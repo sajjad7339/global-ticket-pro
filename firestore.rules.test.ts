@@ -1,0 +1,100 @@
+/**
+ * Firestore Security Rules Verification Suite (Dirty Dozen Payloads)
+ * Intended for @firebase/rules-unit-testing against Firestore Emulator.
+ */
+export const dirtyDozenPayloads = [
+  {
+    name: '1. Role Escalation on Create',
+    collection: 'users',
+    operation: 'create',
+    payload: {
+      uid: 'attacker_1',
+      fullName: 'Attacker',
+      email: 'attacker@example.com',
+      country: 'US',
+      language: 'en',
+      currency: 'USD',
+      role: 'super_admin',
+      status: 'active',
+      kycStatus: 'unverified',
+      acceptedTerms: true,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '2. Role Escalation on Update',
+    collection: 'users',
+    operation: 'update',
+    payload: { role: 'super_admin' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '3. Cross-User PII Read',
+    collection: 'users',
+    operation: 'get',
+    targetId: 'victim_uid',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '4. Unscoped Tickets List Query',
+    collection: 'tickets',
+    operation: 'list',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '5. Shadow Update Ghost Field on Event',
+    collection: 'events',
+    operation: 'update',
+    payload: { shadowFlag: true, featured: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '6. ID Poisoning on Event Create',
+    collection: 'events',
+    operation: 'create',
+    docId: 'bad$id!with/slashes',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '7. Orphaned Ticket Without Atomic Booking',
+    collection: 'tickets',
+    operation: 'create',
+    payload: { eventId: 'non_existent_event', bookingId: 'non_existent_booking' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '8. Terminal State Bypass on Used Ticket',
+    collection: 'tickets',
+    operation: 'update',
+    payload: { entryStatus: 'valid' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '9. Inventory Oversell Beyond Capacity',
+    collection: 'ticket_types',
+    operation: 'update',
+    payload: { sold: 100000 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '10. Payout Status Self-Approval',
+    collection: 'payouts',
+    operation: 'create',
+    payload: { status: 'approved', amount: 5000 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '11. Audit Log Deletion Attempt',
+    collection: 'audit_logs',
+    operation: 'delete',
+    targetId: 'log_1',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '12. Unverified Email Booking Attempt',
+    collection: 'bookings',
+    operation: 'create',
+    auth: { uid: 'u1', email_verified: false },
+    expected: 'PERMISSION_DENIED',
+  },
+];

@@ -1,0 +1,562 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Private user account profile containing PII, preferences, and assigned role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "language": { "type": "string", "enum": ["en", "ur", "ar", "es", "fr", "de", "zh", "hi", "pt"] },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "role": { "type": "string", "enum": ["customer", "organizer", "seller", "player", "super_admin"] },
+        "status": { "type": "string", "enum": ["active", "suspended", "pending_kyc"] },
+        "kycStatus": { "type": "string", "enum": ["unverified", "pending", "verified", "rejected"] },
+        "acceptedTerms": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "country", "language", "currency", "role", "status", "kycStatus", "acceptedTerms", "createdAt", "updatedAt"]
+    },
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Non-PII public profile summary for organizer, seller, and player display.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["customer", "organizer", "seller", "player", "super_admin"] },
+        "verifiedBadge": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "country", "role", "verifiedBadge", "updatedAt"]
+    },
+    "Admin": {
+      "title": "Admin",
+      "description": "Trusted Super Admin registry record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "Organizer": {
+      "title": "Organizer",
+      "description": "Verified event organizer profile and subscription tier.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizationName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "suspended"] },
+        "subscriptionPlan": { "type": "string", "enum": ["starter", "pro", "enterprise"] },
+        "eventLimit": { "type": "number" },
+        "ratingAvg": { "type": "number" },
+        "reviewCount": { "type": "number" },
+        "kycVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "organizationName", "country", "approvalStatus", "subscriptionPlan", "eventLimit", "kycVerified", "createdAt", "updatedAt"]
+    },
+    "Seller": {
+      "title": "Seller",
+      "description": "Invited ticket seller linked to an organizer with unique seller code and commission rate.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerCode": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "commissionPct": { "type": "number" },
+        "status": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "totalSalesCount": { "type": "number" },
+        "totalCommissionUsd": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "organizerId", "sellerCode", "displayName", "commissionPct", "status", "createdAt", "updatedAt"]
+    },
+    "Player": {
+      "title": "Player",
+      "description": "Player or team registration for sports tournaments and gaming competitions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gamerOrPlayerTag": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "teamName": { "type": "string", "maxLength": 80 },
+        "division": { "type": "string", "maxLength": 60 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "entryFeePaid": { "type": "boolean" },
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "checked_in", "disqualified"] },
+        "matchSlot": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "eventId", "gamerOrPlayerTag", "country", "entryFeePaid", "status", "createdAt", "updatedAt"]
+    },
+    "Event": {
+      "title": "Event",
+      "description": "International event or tournament listing with inventory and lifecycle status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "shortDescription": { "type": "string", "maxLength": 320 },
+        "categoryGroup": { "type": "string", "enum": ["SPORTS", "GAMING", "OTHER"] },
+        "category": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "description": { "type": "string", "minLength": 10, "maxLength": 4000 },
+        "posterUrl": { "type": "string", "maxLength": 500 },
+        "galleryUrls": { "type": "array" },
+        "participatingTeams": { "type": "array" },
+        "highlights": { "type": "array" },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "venue": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "eventDate": { "type": "string", "maxLength": 32 },
+        "eventTime": { "type": "string", "maxLength": 16 },
+        "doorsOpenTime": { "type": "string", "maxLength": 32 },
+        "saleStartDate": { "type": "string", "maxLength": 32 },
+        "saleEndDate": { "type": "string", "maxLength": 32 },
+        "baseCurrency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "basePrice": { "type": "number" },
+        "totalQuantity": { "type": "number" },
+        "soldQuantity": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "published", "paused", "cancelled", "completed"] },
+        "featured": { "type": "boolean" },
+        "trending": { "type": "boolean" },
+        "refundPolicy": { "type": "string", "enum": ["flexible", "moderate", "strict", "no_refund"] },
+        "minimumAge": { "type": "number" },
+        "ageRestrictionNote": { "type": "string", "maxLength": 200 },
+        "contactEmail": { "type": "string", "maxLength": 200 },
+        "contactPhone": { "type": "string", "maxLength": 40 },
+        "contactWebsite": { "type": "string", "maxLength": 300 },
+        "taxRatePct": { "type": "number" },
+        "licenseCode": { "type": "string", "maxLength": 64 },
+        "ratingAvg": { "type": "number" },
+        "reviewCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "organizerId", "organizerName", "title", "categoryGroup", "category", "description", "country", "city", "venue", "eventDate", "eventTime", "saleStartDate", "saleEndDate", "baseCurrency", "basePrice", "totalQuantity", "soldQuantity", "status", "refundPolicy", "createdAt", "updatedAt"]
+    },
+    "EventRule": {
+      "title": "EventRule",
+      "description": "Per-event rule and policy entry covering refunds, transfers, age restrictions, QR entry, and prohibited items.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["refund_cancellation", "ticket_transfer", "age_restriction", "entry_qr", "prohibited_safety"] },
+        "templateKey": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "minimumAge": { "type": "number" },
+        "transferAllowed": { "type": "boolean" },
+        "prohibitedItems": { "type": "array" },
+        "mandatory": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventId", "organizerId", "category", "title", "description", "mandatory", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "EventCategory": {
+      "title": "EventCategory",
+      "description": "Standardized international event category taxonomy.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "group": { "type": "string", "enum": ["SPORTS", "GAMING", "OTHER"] },
+        "name": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "group", "name", "active"]
+    },
+    "TicketType": {
+      "title": "TicketType",
+      "description": "Ticket tier inventory for an event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "enum": ["General Admission", "VIP", "Premium", "Backstage", "Player Entry", "Team Registration", "Free Entry"] },
+        "price": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "quantity": { "type": "number" },
+        "sold": { "type": "number" },
+        "perks": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventId", "organizerId", "name", "price", "currency", "quantity", "sold", "createdAt", "updatedAt"]
+    },
+    "Ticket": {
+      "title": "Ticket",
+      "description": "Individual issued event ticket with unique number, cryptographic QR signature, and entry state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ticketNumber": { "type": "string", "minLength": 6, "maxLength": 64, "pattern": "^[A-Z0-9_\\-]+$" },
+        "qrPayload": { "type": "string", "minLength": 10, "maxLength": 600 },
+        "qrSignature": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "bookingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ticketTypeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ticketTypeName": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "eventTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "eventDate": { "type": "string", "maxLength": 32 },
+        "venue": { "type": "string", "maxLength": 160 },
+        "price": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "paymentStatus": { "type": "string", "enum": ["paid", "free", "refunded", "pending"] },
+        "entryStatus": { "type": "string", "enum": ["valid", "used", "cancelled"] },
+        "scannedAt": { "type": "string", "maxLength": 64 },
+        "scannedBy": { "type": "string", "maxLength": 128 },
+        "sellerId": { "type": "string", "maxLength": 128 },
+        "acceptedEventRules": { "type": "boolean" },
+        "acceptedRulesAt": { "type": "string", "maxLength": 64 },
+        "rulesSummary": { "type": "string", "maxLength": 2000 },
+        "purchasedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ticketNumber", "qrPayload", "qrSignature", "bookingId", "eventId", "organizerId", "ticketTypeId", "ticketTypeName", "userId", "customerName", "eventTitle", "eventDate", "venue", "price", "currency", "paymentStatus", "entryStatus", "purchasedAt", "updatedAt"]
+    },
+    "Booking": {
+      "title": "Booking",
+      "description": "Customer ticket order record linking payment, commission breakdown, and coupon usage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ticketTypeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quantity": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "platformFee": { "type": "number" },
+        "sellerCommission": { "type": "number" },
+        "organizerNet": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "couponCode": { "type": "string", "maxLength": 40 },
+        "sellerId": { "type": "string", "maxLength": 128 },
+        "paymentProvider": { "type": "string", "enum": ["free", "test_mode", "stripe", "paypal", "apple_pay", "google_pay", "local"] },
+        "paymentSessionId": { "type": "string", "maxLength": 200 },
+        "acceptedEventRules": { "type": "boolean" },
+        "acceptedRulesAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["confirmed", "refund_requested", "refunded", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "eventId", "organizerId", "ticketTypeId", "quantity", "unitPrice", "totalAmount", "currency", "paymentProvider", "status", "createdAt", "updatedAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Verified payment transaction metadata (no raw card details).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["free", "test_mode", "stripe", "paypal", "apple_pay", "google_pay", "local"] },
+        "providerRef": { "type": "string", "maxLength": 200 },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "status": { "type": "string", "enum": ["succeeded", "refunded", "failed"] },
+        "verifiedByServer": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "bookingId", "userId", "organizerId", "provider", "amount", "currency", "status", "verifiedByServer", "createdAt"]
+    },
+    "Refund": {
+      "title": "Refund",
+      "description": "Customer refund request and organizer/admin approval state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["requested", "approved", "rejected", "processed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "bookingId", "userId", "organizerId", "eventId", "amount", "currency", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "Commission": {
+      "title": "Commission",
+      "description": "Platform fee and commission configuration or ledger record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["config", "ledger"] },
+        "percentagePct": { "type": "number" },
+        "fixedTicketFeeUsd": { "type": "number" },
+        "defaultSellerCommissionPct": { "type": "number" },
+        "withdrawalFeePct": { "type": "number" },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "amountUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "percentagePct", "fixedTicketFeeUsd", "defaultSellerCommissionPct", "withdrawalFeePct", "updatedAt"]
+    },
+    "Wallet": {
+      "title": "Wallet",
+      "description": "Financial balance ledger for organizers and sellers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerType": { "type": "string", "enum": ["organizer", "seller"] },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "totalEarnings": { "type": "number" },
+        "availableBalance": { "type": "number" },
+        "pendingBalance": { "type": "number" },
+        "withdrawnAmount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "ownerType", "currency", "totalEarnings", "availableBalance", "pendingBalance", "withdrawnAmount", "updatedAt"]
+    },
+    "Payout": {
+      "title": "Payout",
+      "description": "Withdrawal request by organizer or seller requiring KYC and fraud verification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "walletId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "amount": { "type": "number" },
+        "feeAmount": { "type": "number" },
+        "netAmount": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "method": { "type": "string", "enum": ["bank_transfer", "stripe_connect", "paypal_payout"] },
+        "destinationMask": { "type": "string", "minLength": 4, "maxLength": 80 },
+        "kycVerified": { "type": "boolean" },
+        "fraudCheckPassed": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending", "approved", "paid", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "walletId", "amount", "feeAmount", "netAmount", "currency", "method", "destinationMask", "kycVerified", "fraudCheckPassed", "status", "createdAt", "updatedAt"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Organizer discount code for events.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[A-Z0-9_\\-]+$" },
+        "discountPct": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "active": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventId", "organizerId", "code", "discountPct", "maxUses", "usedCount", "active", "createdAt"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Verified customer rating and written review for completed events.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "minLength": 3, "maxLength": 1000 },
+        "verifiedPurchase": { "type": "boolean" },
+        "reported": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventId", "organizerId", "userId", "authorName", "rating", "comment", "verifiedPurchase", "reported", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "User notification feed for bookings, payouts, events, and registrations.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["ticket_purchase", "payment", "event_update", "event_cancelled", "refund", "player_registration", "seller_sale", "payout"] },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "channel": { "type": "string", "enum": ["in_app", "email", "push", "sms"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "type", "title", "body", "channel", "read", "createdAt"]
+    },
+    "Country": {
+      "title": "Country",
+      "description": "Country configuration including tax rate, legal status, and supported payment providers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 8, "pattern": "^[A-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "defaultCurrency": { "type": "string", "minLength": 3, "maxLength": 6 },
+        "taxRatePct": { "type": "number" },
+        "supportedPayments": { "type": "array" },
+        "enabled": { "type": "boolean" }
+      },
+      "required": ["id", "name", "defaultCurrency", "taxRatePct", "supportedPayments", "enabled"]
+    },
+    "Currency": {
+      "title": "Currency",
+      "description": "Supported currency and exchange rate relative to USD.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 6, "pattern": "^[A-Z]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "rateToUsd": { "type": "number" },
+        "enabled": { "type": "boolean" }
+      },
+      "required": ["id", "symbol", "name", "rateToUsd", "enabled"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and financial audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetCollection": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "details": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "action", "targetCollection", "targetId", "severity", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private user account profiles with PII isolation."
+    },
+    "/users_public/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Non-PII public profile summaries."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Trusted Super Admin accounts."
+    },
+    "/organizers/{organizerId}": {
+      "schema": { "$ref": "#/entities/Organizer" },
+      "description": "Event organizer profiles and approval statuses."
+    },
+    "/sellers/{sellerId}": {
+      "schema": { "$ref": "#/entities/Seller" },
+      "description": "Authorized ticket sellers and commission assignments."
+    },
+    "/players/{playerId}": {
+      "schema": { "$ref": "#/entities/Player" },
+      "description": "Tournament player and team registrations."
+    },
+    "/events/{eventId}": {
+      "schema": { "$ref": "#/entities/Event" },
+      "description": "Global events, tournaments, and shows."
+    },
+    "/event_rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/EventRule" },
+      "description": "Per-event rules and policies managed by event organizers and super admins."
+    },
+    "/event_categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/EventCategory" },
+      "description": "Standardized event category taxonomy."
+    },
+    "/ticket_types/{ticketTypeId}": {
+      "schema": { "$ref": "#/entities/TicketType" },
+      "description": "Event ticket tiers and inventory."
+    },
+    "/tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/Ticket" },
+      "description": "Issued tickets with unique QR payloads and entry states."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/Booking" },
+      "description": "Customer bookings and payment breakdowns."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Verified payment transaction records."
+    },
+    "/refunds/{refundId}": {
+      "schema": { "$ref": "#/entities/Refund" },
+      "description": "Refund requests and processing statuses."
+    },
+    "/commissions/{commissionId}": {
+      "schema": { "$ref": "#/entities/Commission" },
+      "description": "Platform fee settings and commission ledger entries."
+    },
+    "/wallets/{walletId}": {
+      "schema": { "$ref": "#/entities/Wallet" },
+      "description": "Organizer and seller financial balances."
+    },
+    "/payouts/{payoutId}": {
+      "schema": { "$ref": "#/entities/Payout" },
+      "description": "Payout withdrawal requests and KYC checks."
+    },
+    "/coupons/{couponId}": {
+      "schema": { "$ref": "#/entities/Coupon" },
+      "description": "Event promotional discount coupons."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Verified event reviews and star ratings."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User notification feed."
+    },
+    "/countries/{countryId}": {
+      "schema": { "$ref": "#/entities/Country" },
+      "description": "Supported countries, tax rates, and payment providers."
+    },
+    "/currencies/{currencyId}": {
+      "schema": { "$ref": "#/entities/Currency" },
+      "description": "Multi-currency exchange rate registry."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Security and financial audit logs."
+    }
+  }
+}

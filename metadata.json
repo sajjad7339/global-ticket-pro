@@ -1,0 +1,6 @@
+{
+  "name": "Global Ticket Pro",
+  "description": "International event ticketing, player registration, QR entry verification, and multi-currency marketplace.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
