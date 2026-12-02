@@ -9,7 +9,7 @@ import {
   SEED_TICKET_TYPES,
 } from '../data/catalog';
 import { isRtlLanguage } from '../i18n/translations';
-import { auth, BOOTSTRAP_ADMIN_EMAIL } from '../lib/firebase';
+import { auth, formatPermissionError, isBootstrapAdminEmail } from '../lib/firebase';
 import {
   ensureUserProfile,
   seedInitialMarketplaceCatalog,
@@ -44,6 +44,8 @@ interface AppContextValue {
   firebaseUser: FirebaseUser | null;
   profile: UserProfile | null;
   setProfile: React.Dispatch<React.SetStateAction<UserProfile | null>>;
+  authError: string;
+  clearAuthError: () => void;
   isAdmin: boolean;
   activeView: ActiveView;
   setActiveView: (view: ActiveView) => void;
@@ -80,6 +82,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [authError, setAuthError] = useState('');
 
   const [activeView, setActiveView] = useState<ActiveView>(initialSharedEventId ? 'event_detail' : 'home');
   const [selectedEventId, setSelectedEventId] = useState<string | null>(initialSharedEventId);
@@ -107,17 +110,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
+      setAuthError('');
       if (user) {
         try {
-          const userProf = await ensureUserProfile(user);
+          const userProf = await ensureUserProfile({
+            uid: user.uid,
+            displayName: user.displayName,
+            email: user.email,
+            photoURL: user.photoURL,
+            emailVerified: user.emailVerified,
+          });
           setProfile(userProf);
           setLanguage(userProf.language || 'en');
           setSelectedCurrency(userProf.currency || 'USD');
-          if (user.email === BOOTSTRAP_ADMIN_EMAIL || userProf.role === 'super_admin') {
+          if (
+            user.emailVerified === true &&
+            (isBootstrapAdminEmail(user.email) || userProf.role === 'super_admin')
+          ) {
             await seedInitialMarketplaceCatalog(user.uid);
           }
         } catch (e) {
           console.error('Failed loading profile:', e);
+          setAuthError(formatPermissionError(e, 'Failed to initialize your account profile.'));
         }
       } else {
         setProfile(null);
@@ -147,7 +161,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const isAdmin = Boolean(
     firebaseUser &&
-      (firebaseUser.email === BOOTSTRAP_ADMIN_EMAIL || profile?.role === 'super_admin')
+      firebaseUser.emailVerified === true &&
+      (isBootstrapAdminEmail(firebaseUser.email) ||
+        (profile?.role === 'super_admin' && profile?.status === 'active'))
   );
 
   const openEventDetail = (eventId: string) => {
@@ -168,6 +184,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       profile,
       setProfile,
+      authError,
+      clearAuthError: () => setAuthError(''),
       isAdmin,
       activeView,
       setActiveView,
@@ -196,6 +214,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authReady,
       firebaseUser,
       profile,
+      authError,
       isAdmin,
       activeView,
       selectedEventId,

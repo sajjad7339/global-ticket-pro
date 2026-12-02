@@ -47,7 +47,7 @@ export interface OrganizerProfile {
   organizationName: string;
   country: string;
   city?: string;
-  approvalStatus: 'pending' | 'approved' | 'suspended';
+  approvalStatus: 'pending' | 'approved' | 'suspended' | 'rejected';
   subscriptionPlan: 'starter' | 'pro' | 'enterprise';
   eventLimit: number;
   ratingAvg?: number;
@@ -136,7 +136,7 @@ export interface EventItem {
   basePrice: number;
   totalQuantity: number;
   soldQuantity: number;
-  status: 'draft' | 'published' | 'paused' | 'cancelled' | 'completed';
+  status: 'draft' | 'published' | 'paused' | 'cancelled' | 'completed' | 'rejected';
   featured?: boolean;
   trending?: boolean;
   refundPolicy: 'flexible' | 'moderate' | 'strict' | 'no_refund';

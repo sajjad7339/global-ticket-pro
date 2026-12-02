@@ -13,7 +13,7 @@ import {
 import { useApp } from '../context/AppContext';
 import { buildDefaultRulesForEvent } from '../data/catalog';
 import { formatCurrencyValue, t } from '../i18n/translations';
-import { signInWithGooglePopup } from '../lib/firebase';
+import { formatPermissionError, signInWithGooglePopup } from '../lib/firebase';
 import {
   completeBookingTransaction,
   fetchUserDashboardData,
@@ -28,7 +28,18 @@ import type {
   WalletRecord,
 } from '../types/models';
 import { buildRulesSummaryText, downloadTicketPdf, generateQrDataUrl } from '../utils/pdfTicket';
+import {
+  validateOptionalText,
+  validateQuantityValue,
+  validateRequiredText,
+} from '../utils/formValidation';
 import { SalesReportPanel } from './SalesReportPanel';
+import {
+  FieldErrorText,
+  FieldStatusIcon,
+  getValidatedInputClass,
+  RequiredMark,
+} from './ValidationIndicator';
 
 function PosQrPreview({ payload }: { payload: string }) {
   const [src, setSrc] = useState('');
@@ -60,6 +71,7 @@ export function SellerDashboard() {
   const [sellerBookings, setSellerBookings] = useState<BookingRecord[]>([]);
   const [sellerTab, setSellerTab] = useState<'pos' | 'reports' | 'codes'>('pos');
   const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   // Seller POS state
   const publishedEvents = useMemo(() => events.filter((e) => e.status === 'published'), [events]);
@@ -73,11 +85,15 @@ export function SellerDashboard() {
 
   const loadSellerData = async () => {
     if (!firebaseUser) return;
-    const d = await fetchUserDashboardData(firebaseUser.uid);
-    setSellers(d.sellerProfiles);
-    setWallets(d.wallets);
-    const activeCodes = new Set(d.sellerProfiles.map((s) => s.sellerCode));
-    setSellerBookings(d.bookings.filter((b) => b.sellerId && (activeCodes.has(b.sellerId) || b.userId === firebaseUser.uid)));
+    try {
+      const d = await fetchUserDashboardData(firebaseUser.uid);
+      setSellers(d.sellerProfiles);
+      setWallets(d.wallets);
+      const activeCodes = new Set(d.sellerProfiles.map((s) => s.sellerCode));
+      setSellerBookings(d.bookings.filter((b) => b.sellerId && (activeCodes.has(b.sellerId) || b.userId === firebaseUser.uid)));
+    } catch (err) {
+      setErrorMsg(formatPermissionError(err, 'Failed to load seller dashboard data.'));
+    }
   };
 
   useEffect(() => {
@@ -104,7 +120,16 @@ export function SellerDashboard() {
 
   const selectedPosEvent = publishedEvents.find((e) => e.id === posEventId);
   const selectedPosTier = posTiers.find((t) => t.id === posTierId);
+  const posTierRemaining = selectedPosTier ? Math.max(0, selectedPosTier.quantity - selectedPosTier.sold) : 0;
   const activeSeller = sellers.find((s) => s.status === 'active') || sellers[0];
+
+  useEffect(() => {
+    if (posTierRemaining > 0 && posQty > posTierRemaining) {
+      setPosQty(posTierRemaining);
+    } else if (posQty < 1) {
+      setPosQty(1);
+    }
+  }, [posTierRemaining, posQty]);
 
   const posEventRules = useMemo(() => {
     if (!selectedPosEvent) return [];
@@ -165,15 +190,59 @@ export function SellerDashboard() {
   }
 
   const handleActivateSelfSeller = async () => {
-    const s = await selfActivateSellerAccount(profile.fullName, commissionConfig.defaultSellerCommissionPct);
-    setStatusMsg(`Seller ID ${s.sellerCode} activated with ${s.commissionPct}% commission.`);
-    await loadSellerData();
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const s = await selfActivateSellerAccount(profile.fullName, commissionConfig.defaultSellerCommissionPct);
+      setStatusMsg(`Seller ID ${s.sellerCode} activated with ${s.commissionPct}% commission.`);
+      await loadSellerData();
+    } catch (err) {
+      setErrorMsg(formatPermissionError(err, 'Unable to activate Seller ID.'));
+    }
   };
+
+  const posQtyMax = Math.max(1, Math.min(10, posTierRemaining || 1));
+  const posQtyVal =
+    posTierRemaining === 0
+      ? { valid: false, error: 'Selected ticket tier is sold out.', showSuccess: false, showError: true }
+      : validateQuantityValue(posQty, 1, posQtyMax, 'Quantity');
+  const posCustomerNameVal = validateRequiredText(posCustomerName, 'Customer full name', 2, 120);
+  const posRulesVal = posAcceptedRules
+    ? { valid: true, error: null, showSuccess: true, showError: false }
+    : {
+        valid: false,
+        error: 'Customer acceptance of event rules & policies is required.',
+        showSuccess: false,
+        showError: true,
+      };
+  const isPosFormValid = Boolean(
+    selectedPosEvent &&
+      selectedPosTier &&
+      posTierRemaining > 0 &&
+      posQtyVal.valid &&
+      posCustomerNameVal.valid &&
+      posAcceptedRules
+  );
 
   const handlePosSellTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedPosEvent || !selectedPosTier) return;
     setStatusMsg('');
+    setErrorMsg('');
+
+    if (!posCustomerNameVal.valid) {
+      setStatusMsg(posCustomerNameVal.error || 'Customer full name is required.');
+      return;
+    }
+
+    if (posTierRemaining === 0 || !posQtyVal.valid || posQty > posTierRemaining) {
+      setStatusMsg(
+        posTierRemaining === 0
+          ? `${selectedPosTier.name} is sold out.`
+          : `Only ${posTierRemaining} ticket(s) remaining in ${selectedPosTier.name}.`
+      );
+      return;
+    }
 
     if (!posAcceptedRules) {
       setStatusMsg(t(language, 'mustAcceptRulesError'));
@@ -225,7 +294,7 @@ export function SellerDashboard() {
       );
       await loadSellerData();
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Ticket sale failed.');
+      setErrorMsg(formatPermissionError(err, 'Ticket sale failed.'));
     } finally {
       setPosSelling(false);
     }
@@ -322,6 +391,13 @@ export function SellerDashboard() {
         ))}
       </div>
 
+      {errorMsg && (
+        <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-center gap-2 font-medium">
+          <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
       {statusMsg && (
         <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-[#09142B] flex items-center gap-2">
           <ShieldAlert className="w-4 h-4 text-[#2563EB] shrink-0" />
@@ -344,27 +420,39 @@ export function SellerDashboard() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Select Published Event</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Select Published Event <RequiredMark />
+              </label>
               <select
                 value={posEventId}
                 onChange={(e) => setPosEventId(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                className={`w-full px-3 py-2 text-sm border rounded-lg focus:outline-none ${
+                  posEventId ? 'border-emerald-500' : 'border-red-500'
+                }`}
               >
-                {publishedEvents.map((evt) => (
-                  <option key={evt.id} value={evt.id}>
-                    {evt.title} ({evt.city})
-                  </option>
-                ))}
+                {publishedEvents.length === 0 ? (
+                  <option value="">No published events available</option>
+                ) : (
+                  publishedEvents.map((evt) => (
+                    <option key={evt.id} value={evt.id}>
+                      {evt.title} ({evt.city})
+                    </option>
+                  ))
+                )}
               </select>
             </div>
 
             <div className="grid sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Ticket Tier</label>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Ticket Tier <RequiredMark />
+                </label>
                 <select
                   value={posTierId}
                   onChange={(e) => setPosTierId(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  className={`w-full px-3 py-2 text-sm border rounded-lg focus:outline-none ${
+                    posTierId && posTierRemaining > 0 ? 'border-emerald-500' : 'border-red-500'
+                  }`}
                 >
                   {posTiers.map((tier) => (
                     <option key={tier.id} value={tier.id}>
@@ -374,27 +462,45 @@ export function SellerDashboard() {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Quantity</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={posQty}
-                  onChange={(e) => setPosQty(Math.max(1, Number(e.target.value)))}
-                  className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                />
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Quantity <RequiredMark />
+                </label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={1}
+                    max={posQtyMax}
+                    disabled={posTierRemaining === 0}
+                    value={Number.isNaN(posQty) ? '' : posQty}
+                    onChange={(e) =>
+                      setPosQty(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                    }
+                    className={getValidatedInputClass(
+                      posQtyVal,
+                      'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none disabled:opacity-50 transition-colors'
+                    )}
+                  />
+                  <FieldStatusIcon validation={posQtyVal} />
+                </div>
+                <FieldErrorText validation={posQtyVal} />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Customer Full Name</label>
-              <input
-                required
-                value={posCustomerName}
-                onChange={(e) => setPosCustomerName(e.target.value)}
-                placeholder="Customer Full Name"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Customer Full Name <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  required
+                  value={posCustomerName}
+                  onChange={(e) => setPosCustomerName(e.target.value)}
+                  placeholder="Customer Full Name"
+                  className={getValidatedInputClass(posCustomerNameVal)}
+                />
+                <FieldStatusIcon validation={posCustomerNameVal} />
+              </div>
+              <FieldErrorText validation={posCustomerNameVal} />
             </div>
 
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-1.5 text-xs">
@@ -413,14 +519,29 @@ export function SellerDashboard() {
             </div>
 
             {selectedPosEvent && (
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5 text-xs">
-                <div className="font-semibold text-[#09142B]">
-                  {t(language, 'eventRulesPolicies')} ·{' '}
-                  <span className="font-normal text-slate-600">
-                    {selectedPosEvent.minimumAge && selectedPosEvent.minimumAge > 0
-                      ? `${t(language, 'ageRestriction')}: ${selectedPosEvent.minimumAge}+`
-                      : t(language, 'allAgesWelcome')}{' '}
-                    · Refund: {selectedPosEvent.refundPolicy.replace('_', ' ')}
+              <div
+                className={`p-3.5 rounded-lg border space-y-2 text-xs transition-colors ${
+                  posRulesVal.showError
+                    ? 'bg-red-50/30 border-red-500'
+                    : 'bg-emerald-50/30 border-emerald-500'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-semibold text-[#09142B]">
+                  <span>
+                    {t(language, 'eventRulesPolicies')} <RequiredMark /> ·{' '}
+                    <span className="font-normal text-slate-600">
+                      {selectedPosEvent.minimumAge && selectedPosEvent.minimumAge > 0
+                        ? `${t(language, 'ageRestriction')}: ${selectedPosEvent.minimumAge}+`
+                        : t(language, 'allAgesWelcome')}{' '}
+                      · Refund: {selectedPosEvent.refundPolicy.replace('_', ' ')}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-xs" aria-label={posAcceptedRules ? 'Accepted' : 'Required'}>
+                    {posAcceptedRules ? (
+                      <span className="text-emerald-600 font-extrabold text-sm">✓</span>
+                    ) : (
+                      <span className="text-red-600 font-bold">❌</span>
+                    )}
                   </span>
                 </div>
                 <label className="flex items-start gap-2.5 cursor-pointer select-none text-slate-700">
@@ -432,15 +553,20 @@ export function SellerDashboard() {
                   />
                   <span>{t(language, 'acceptRulesCheckbox')}</span>
                 </label>
+                <FieldErrorText validation={posRulesVal} />
               </div>
             )}
 
             <button
               type="submit"
-              disabled={posSelling || !selectedPosEvent || !selectedPosTier}
-              className="w-full py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              disabled={posSelling || !isPosFormValid}
+              className="w-full py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
-              {posSelling ? 'Issuing Signed QR Pass...' : 'Sell Ticket & Generate QR Pass'}
+              {posTierRemaining === 0
+                ? 'Tier Sold Out'
+                : posSelling
+                  ? 'Issuing Signed QR Pass...'
+                  : 'Sell Ticket & Generate QR Pass'}
             </button>
           </form>
 
@@ -552,6 +678,7 @@ export function PlayerHubView() {
   const [teamName, setTeamName] = useState('');
   const [division, setDivision] = useState('Open Bracket');
   const [message, setMessage] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
   const tournamentEvents = useMemo(
     () => events.filter((e) => e.categoryGroup === 'SPORTS' || e.categoryGroup === 'GAMING'),
@@ -566,33 +693,52 @@ export function PlayerHubView() {
 
   const loadPlayers = async () => {
     if (!firebaseUser) return;
-    const data = await fetchUserDashboardData(firebaseUser.uid);
-    setRegistrations(data.players);
+    try {
+      const data = await fetchUserDashboardData(firebaseUser.uid);
+      setRegistrations(data.players);
+    } catch (err) {
+      setErrorMsg(formatPermissionError(err, 'Unable to load your tournament registrations.'));
+    }
   };
 
   useEffect(() => {
     loadPlayers();
   }, [firebaseUser]);
 
+  const gamerTagVal = validateRequiredText(gamerTag, 'Player / Gamer Tag', 2, 64);
+  const teamNameVal = validateOptionalText(teamName, 'Team Name', 80, 2);
+  const competitionVal = validateRequiredText(selectedEventId, 'Competition', 1, 120);
+  const isPlayerFormValid = competitionVal.valid && gamerTagVal.valid && teamNameVal.valid;
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    setMessage('');
+    setErrorMsg('');
     if (!firebaseUser || !profile) {
-      await signInWithGooglePopup();
+      try {
+        await signInWithGooglePopup();
+      } catch {
+        setErrorMsg('Sign-in popup was closed or blocked.');
+      }
       return;
     }
-    if (!selectedEventId || gamerTag.trim().length < 2) return;
-    await registerPlayerForTournament({
-      eventId: selectedEventId,
-      gamerOrPlayerTag: gamerTag.trim(),
-      teamName: teamName.trim(),
-      division,
-      country: profile.country,
-      entryFeePaid: true,
-    });
-    setMessage(`Registered "${gamerTag}" into tournament roster.`);
-    setGamerTag('');
-    setTeamName('');
-    await loadPlayers();
+    if (!isPlayerFormValid) return;
+    try {
+      await registerPlayerForTournament({
+        eventId: selectedEventId,
+        gamerOrPlayerTag: gamerTag.trim(),
+        teamName: teamName.trim(),
+        division,
+        country: profile.country,
+        entryFeePaid: true,
+      });
+      setMessage(`Registered "${gamerTag}" into tournament roster.`);
+      setGamerTag('');
+      setTeamName('');
+      await loadPlayers();
+    } catch (err) {
+      setErrorMsg(formatPermissionError(err, 'Tournament registration failed.'));
+    }
   };
 
   return (
@@ -612,44 +758,63 @@ export function PlayerHubView() {
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Select Competition</label>
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              Select Competition <RequiredMark />
+            </label>
             <select
               value={selectedEventId}
               onChange={(e) => setSelectedEventId(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              className={`w-full px-3 py-2 text-sm border rounded-lg focus:outline-none ${
+                competitionVal.valid ? 'border-emerald-500' : 'border-red-500'
+              }`}
             >
-              {tournamentEvents.map((evt) => (
-                <option key={evt.id} value={evt.id}>
-                  {evt.title} ({evt.category})
-                </option>
-              ))}
+              {tournamentEvents.length === 0 ? (
+                <option value="">No active tournaments available</option>
+              ) : (
+                tournamentEvents.map((evt) => (
+                  <option key={evt.id} value={evt.id}>
+                    {evt.title} ({evt.category})
+                  </option>
+                ))
+              )}
             </select>
+            <FieldErrorText validation={competitionVal} />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Player / Gamer Tag</label>
-            <input
-              required
-              value={gamerTag}
-              onChange={(e) => setGamerTag(e.target.value)}
-              placeholder="e.g. Striker_99"
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-            />
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              Player / Gamer Tag <RequiredMark />
+            </label>
+            <div className="relative">
+              <input
+                required
+                value={gamerTag}
+                onChange={(e) => setGamerTag(e.target.value)}
+                placeholder="e.g. Striker_99"
+                className={getValidatedInputClass(gamerTagVal)}
+              />
+              <FieldStatusIcon validation={gamerTagVal} />
+            </div>
+            <FieldErrorText validation={gamerTagVal} />
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Team Name (Optional)</label>
-              <input
-                value={teamName}
-                onChange={(e) => setTeamName(e.target.value)}
-                placeholder="Team Alpha"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
+              <div className="relative">
+                <input
+                  value={teamName}
+                  onChange={(e) => setTeamName(e.target.value)}
+                  placeholder="Team Alpha"
+                  className={getValidatedInputClass(teamNameVal)}
+                />
+                <FieldStatusIcon validation={teamNameVal} />
+              </div>
+              <FieldErrorText validation={teamNameVal} />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Division</label>
-              <select value={division} onChange={(e) => setDivision(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg">
+              <select value={division} onChange={(e) => setDivision(e.target.value)} className="w-full px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none">
                 <option value="Open Bracket">Open Bracket</option>
                 <option value="Pro Qualifier">Pro Qualifier</option>
                 <option value="Premier Squad">Premier Squad</option>
@@ -657,12 +822,14 @@ export function PlayerHubView() {
             </div>
           </div>
 
+          {errorMsg && <p className="text-xs text-red-700 font-medium">{errorMsg}</p>}
           {message && <p className="text-xs text-emerald-700 font-medium">{message}</p>}
 
           <div className="flex gap-2">
             <button
               type="submit"
-              className="flex-1 py-2.5 bg-[#2563EB] text-white text-xs font-semibold rounded-lg hover:bg-blue-700 cursor-pointer"
+              disabled={Boolean(firebaseUser) && !isPlayerFormValid}
+              className="flex-1 py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
               {firebaseUser ? 'Submit Player Registration' : 'Sign In to Register'}
             </button>

@@ -33,18 +33,20 @@ export function MarketplaceHome({ mode }: { mode: 'home' | 'explore' }) {
 
   const filteredEvents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return events.filter((evt) => {
-      if (evt.status === 'draft') return false;
-      if (selectedCountry !== 'ALL' && evt.country !== selectedCountry) return false;
-      if (groupFilter !== 'ALL' && evt.categoryGroup !== groupFilter) return false;
-      if (categoryFilter !== 'ALL' && evt.category !== categoryFilter) return false;
-      if (dateFilter && evt.eventDate < dateFilter) return false;
-      if (q) {
-        const hay = `${evt.title} ${evt.city} ${evt.country} ${evt.venue} ${evt.category} ${evt.organizerName}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    return events
+      .filter((evt) => {
+        if (evt.status === 'draft') return false;
+        if (selectedCountry !== 'ALL' && evt.country !== selectedCountry) return false;
+        if (groupFilter !== 'ALL' && evt.categoryGroup !== groupFilter) return false;
+        if (categoryFilter !== 'ALL' && evt.category !== categoryFilter) return false;
+        if (dateFilter && evt.eventDate < dateFilter) return false;
+        if (q) {
+          const hay = `${evt.title} ${evt.city} ${evt.country} ${evt.venue} ${evt.category} ${evt.organizerName}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   }, [events, selectedCountry, groupFilter, categoryFilter, dateFilter, searchQuery]);
 
   const featuredEvents = useMemo(

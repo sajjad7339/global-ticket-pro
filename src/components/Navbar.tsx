@@ -12,7 +12,7 @@ export function Navbar() {
     { id: 'seller', label: t(language, 'sellerPortal') },
     { id: 'players', label: t(language, 'tournaments') },
     { id: 'scanner', label: t(language, 'qrScanner') },
-    ...(isAdmin ? [{ id: 'admin' as ActiveView, label: t(language, 'admin') }] : []),
+    { id: 'admin', label: t(language, 'admin') },
   ];
 
   const handlePrimaryAuth = () => {

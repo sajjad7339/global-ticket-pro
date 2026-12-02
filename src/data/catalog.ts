@@ -600,7 +600,7 @@ export function buildDefaultRulesForEvent(
       eventId,
       organizerId,
       category: 'age_restriction',
-      templateKey: minAge === 0 ? 'tpl_age_general' : undefined,
+      ...(minAge === 0 ? { templateKey: 'tpl_age_general' } : {}),
       title: minAge > 0 ? `Minimum Age ${minAge}+ & Gate ID Check` : 'Age Restrictions & Gate Identification',
       description:
         minAge > 0

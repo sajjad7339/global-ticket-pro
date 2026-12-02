@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  CheckCircle2,
   Download,
   Edit3,
+  ExternalLink,
+  Layers,
   PlusCircle,
   QrCode,
   ShieldCheck,
   Tag,
+  Ticket,
   Trash2,
   Users,
   Wallet,
@@ -14,18 +19,22 @@ import {
 import { useApp } from '../context/AppContext';
 import { EVENT_CATEGORIES, EVENT_GALLERY_PRESETS } from '../data/catalog';
 import { formatCurrencyValue, getRuleCategoryLabel, t } from '../i18n/translations';
-import { signInWithGooglePopup } from '../lib/firebase';
+import { formatPermissionError, signInWithGooglePopup } from '../lib/firebase';
 import {
   applyDefaultRulesTemplate,
   approveOrRejectRefundWithBookingSync,
   createEventCoupon,
   createEventRule,
   createEventWithTiers,
+  createTicketTypeInventory,
   deleteEventRule,
+  deleteTicketTypeInventory,
   fetchOrganizerDashboardData,
   fetchOrganizerPlayers,
   fetchRulesForEvent,
+  fetchTicketTypesForEvent,
   fetchUserDashboardData,
+  inspectCurrentAccountDiagnostics,
   inviteSellerAccount,
   reconcileOrganizerWallet,
   submitPayoutRequest,
@@ -34,6 +43,8 @@ import {
   updateEventRule,
   updateEventStatus,
   updatePlayerRegistrationStatus,
+  updateTicketTypeInventory,
+  type AccountDiagnostics,
 } from '../services/firestoreService';
 import type {
   BookingRecord,
@@ -47,10 +58,31 @@ import type {
   RefundRecord,
   SellerProfile,
   TicketTierName,
+  TicketType,
   WalletRecord,
 } from '../types/models';
 import { EventRulesSection } from './EventRulesSection';
 import { SalesReportPanel } from './SalesReportPanel';
+import {
+  validateCouponCodeInput,
+  validateEmail,
+  validateNumberRange,
+  validateOptionalText,
+  validateOptionalUid,
+  validatePhone,
+  validatePriceValue,
+  validateQuantityValue,
+  validateRequiredDate,
+  validateRequiredText,
+  validateSaleEndDate,
+  validateWebsiteUrl,
+} from '../utils/formValidation';
+import {
+  FieldErrorText,
+  FieldStatusIcon,
+  getValidatedInputClass,
+  RequiredMark,
+} from './ValidationIndicator';
 
 const TIER_NAMES: TicketTierName[] = [
   'General Admission',
@@ -78,12 +110,17 @@ function parseCommaList(raw: string, maxItems: number): string[] {
     .slice(0, maxItems);
 }
 
+function extractReadableError(err: unknown): string {
+  return formatPermissionError(err, 'An unexpected error occurred.');
+}
+
 export function OrganizerDashboard() {
   const {
     firebaseUser,
     profile,
     isAdmin,
     events: catalogEvents,
+    ticketTypes: globalTicketTypes,
     eventRules: globalEventRules,
     countries,
     selectedCurrency,
@@ -91,10 +128,11 @@ export function OrganizerDashboard() {
     commissionConfig,
     language,
     setActiveView,
+    openEventDetail,
   } = useApp();
 
   const [tab, setTab] = useState<
-    'events' | 'create' | 'rules' | 'reports' | 'players' | 'sellers' | 'coupons' | 'refunds' | 'wallet'
+    'events' | 'create' | 'inventory' | 'rules' | 'reports' | 'players' | 'sellers' | 'coupons' | 'refunds' | 'wallet'
   >('events');
   const [events, setEvents] = useState<EventItem[]>([]);
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
@@ -105,16 +143,22 @@ export function OrganizerDashboard() {
   const [wallets, setWallets] = useState<WalletRecord[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
   const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [lastPublishedEventId, setLastPublishedEventId] = useState<string | null>(null);
+  const [publishingEvent, setPublishingEvent] = useState(false);
+  const [updatingEventId, setUpdatingEventId] = useState<string | null>(null);
+  const [accountDiag, setAccountDiag] = useState<AccountDiagnostics | null>(null);
 
   // Manageable events: organizer's own events, or all platform events when Super Admin
   const manageableEvents = useMemo(() => {
-    if (!isAdmin) return events;
     const byId = new Map<string, EventItem>();
     for (const e of events) byId.set(e.id, e);
-    for (const e of catalogEvents) {
-      if (!byId.has(e.id)) byId.set(e.id, e);
+    if (isAdmin) {
+      for (const e of catalogEvents) {
+        if (!byId.has(e.id)) byId.set(e.id, e);
+      }
     }
-    return Array.from(byId.values());
+    return Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }, [events, catalogEvents, isAdmin]);
 
   // Edit Event Modal state (all Event Description fields)
@@ -196,6 +240,21 @@ export function OrganizerDashboard() {
   const [editRuleProhibited, setEditRuleProhibited] = useState('');
   const [editRuleMandatory, setEditRuleMandatory] = useState<boolean>(true);
 
+  // Inventory Manager state
+  const [selectedInventoryEventId, setSelectedInventoryEventId] = useState('');
+  const [inventoryTiers, setInventoryTiers] = useState<TicketType[]>([]);
+  const [inventoryLoading, setInventoryLoading] = useState(false);
+  const [inventorySaving, setInventorySaving] = useState(false);
+  const [newTierName, setNewTierName] = useState<TicketTierName>('General Admission');
+  const [newTierPrice, setNewTierPrice] = useState<number>(35);
+  const [newTierQty, setNewTierQty] = useState<number>(100);
+  const [newTierPerks, setNewTierPerks] = useState<string>('Standard Gate Entry');
+  const [editingTierId, setEditingTierId] = useState<string | null>(null);
+  const [editTierName, setEditTierName] = useState<TicketTierName>('General Admission');
+  const [editTierPrice, setEditTierPrice] = useState<number>(0);
+  const [editTierQty, setEditTierQty] = useState<number>(1);
+  const [editTierPerks, setEditTierPerks] = useState<string>('');
+
   // Seller & Coupon state
   const [sellerName, setSellerName] = useState('');
   const [sellerUserId, setSellerUserId] = useState('');
@@ -221,45 +280,70 @@ export function OrganizerDashboard() {
     setEventRulesList(fetched);
   };
 
+  const loadInventoryForSelected = async (evtId: string) => {
+    if (!evtId) {
+      setInventoryTiers([]);
+      return;
+    }
+    setInventoryLoading(true);
+    try {
+      const fetched = await fetchTicketTypesForEvent(evtId);
+      setInventoryTiers(fetched);
+    } catch {
+      setInventoryTiers(globalTicketTypes.filter((tItem) => tItem.eventId === evtId));
+    } finally {
+      setInventoryLoading(false);
+    }
+  };
+
   const loadAll = async () => {
     if (!firebaseUser) return;
-    const [orgData, userData] = await Promise.all([
-      fetchOrganizerDashboardData(firebaseUser.uid),
-      fetchUserDashboardData(firebaseUser.uid),
-    ]);
-    setEvents(orgData.events);
-    setBookings(orgData.bookings);
-    setSellers(orgData.sellers);
-    setRefunds(orgData.refunds);
-    setCoupons(orgData.coupons);
+    try {
+      const [orgData, userData] = await Promise.all([
+        fetchOrganizerDashboardData(firebaseUser.uid),
+        fetchUserDashboardData(firebaseUser.uid),
+      ]);
+      setEvents(orgData.events);
+      setBookings(orgData.bookings);
+      setSellers(orgData.sellers);
+      setRefunds(orgData.refunds);
+      setCoupons(orgData.coupons);
 
-    const reconciled = await reconcileOrganizerWallet(firebaseUser.uid, orgData.bookings, userData.payouts).catch(
-      () => null
-    );
-    if (reconciled) {
-      const otherWallets = userData.wallets.filter((w) => w.id !== reconciled.id);
-      setWallets([reconciled, ...otherWallets]);
-    } else {
-      setWallets(userData.wallets);
-    }
-    setPayouts(userData.payouts);
+      const reconciled = await reconcileOrganizerWallet(firebaseUser.uid, orgData.bookings, userData.payouts).catch(
+        () => null
+      );
+      if (reconciled) {
+        const otherWallets = userData.wallets.filter((w) => w.id !== reconciled.id);
+        setWallets([reconciled, ...otherWallets]);
+      } else {
+        setWallets(userData.wallets);
+      }
+      setPayouts(userData.payouts);
 
-    const evtIds = orgData.events.map((e) => e.id);
-    if (evtIds.length > 0) {
-      const roster = await fetchOrganizerPlayers(evtIds).catch(() => []);
-      setPlayers(roster);
-    } else {
-      setPlayers([]);
-    }
+      const evtIds = orgData.events.map((e) => e.id);
+      if (evtIds.length > 0) {
+        const roster = await fetchOrganizerPlayers(evtIds).catch(() => []);
+        setPlayers(roster);
+      } else {
+        setPlayers([]);
+      }
 
-    if (orgData.events.length > 0 && !couponEventId) {
-      setCouponEventId(orgData.events[0].id);
+      if (orgData.events.length > 0 && !couponEventId) {
+        setCouponEventId(orgData.events[0].id);
+      }
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
     }
   };
 
   useEffect(() => {
     loadAll();
-  }, [firebaseUser]);
+    if (firebaseUser) {
+      inspectCurrentAccountDiagnostics().then(setAccountDiag).catch(() => setAccountDiag(null));
+    } else {
+      setAccountDiag(null);
+    }
+  }, [firebaseUser, profile]);
 
   useEffect(() => {
     if (manageableEvents.length > 0 && !manageableEvents.some((e) => e.id === selectedRuleEventId)) {
@@ -268,10 +352,28 @@ export function OrganizerDashboard() {
   }, [manageableEvents, selectedRuleEventId]);
 
   useEffect(() => {
+    if (manageableEvents.length > 0 && !manageableEvents.some((e) => e.id === selectedInventoryEventId)) {
+      setSelectedInventoryEventId(manageableEvents[0].id);
+    }
+  }, [manageableEvents, selectedInventoryEventId]);
+
+  useEffect(() => {
     if (selectedRuleEventId) {
       loadRulesForSelected(selectedRuleEventId);
     }
   }, [selectedRuleEventId]);
+
+  useEffect(() => {
+    if (selectedInventoryEventId) {
+      loadInventoryForSelected(selectedInventoryEventId);
+    }
+  }, [selectedInventoryEventId]);
+
+  useEffect(() => {
+    if (profile?.email && !contactEmail) {
+      setContactEmail(profile.email);
+    }
+  }, [profile?.email]);
 
   if (!firebaseUser || !profile) {
     return (
@@ -295,6 +397,7 @@ export function OrganizerDashboard() {
   const totalTicketsSold = events.reduce((s, e) => s + e.soldQuantity, 0);
   const primaryWallet = wallets.find((w) => w.ownerType === 'organizer') || wallets[0];
   const selectedRuleEvent = manageableEvents.find((e) => e.id === selectedRuleEventId);
+  const selectedInventoryEvent = manageableEvents.find((e) => e.id === selectedInventoryEventId);
 
   const toggleGalleryPreset = (url: string, current: string[], setter: (next: string[]) => void) => {
     if (current.includes(url)) {
@@ -304,72 +407,230 @@ export function OrganizerDashboard() {
     }
   };
 
-  const handleCreateEvent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim() || !venue.trim() || description.trim().length < 10) {
-      setStatusMsg('Please provide event title, venue, and a description of at least 10 characters.');
+  // Live Field Validators across Organizer Studio forms
+  const createTitleVal = validateRequiredText(title, 'Event name', 3, 160);
+  const createShortDescVal = validateOptionalText(shortDescription, 'Short tagline', 320, 2);
+  const createCityVal = validateRequiredText(city, 'City', 2, 80);
+  const createVenueVal = validateRequiredText(venue, 'Venue', 2, 160);
+  const createEventDateVal = validateRequiredDate(eventDate, 'Event date');
+  const createEventTimeVal = validateRequiredDate(eventTime, 'Start time');
+  const createSaleStartVal = validateRequiredDate(saleStartDate, 'Sale start date');
+  const createSaleEndVal = validateSaleEndDate(saleStartDate, saleEndDate);
+  const createEmailVal = validateEmail(contactEmail, true, 'Contact email');
+  const createPhoneVal = validatePhone(contactPhone, false, 'Contact phone');
+  const createWebsiteVal = validateWebsiteUrl(contactWebsite, false);
+  const createDescVal = validateRequiredText(description, 'Full event description', 10, 4000);
+  const createTierValidators = tiers.map((tierItem) => ({
+    price: validatePriceValue(tierItem.price, 'Price'),
+    quantity: validateQuantityValue(tierItem.quantity, 1, 1000000, 'Quantity'),
+    perks: validateOptionalText(tierItem.perks, 'Tier perks', 300, 1),
+  }));
+  const isCreateEventValid =
+    createTitleVal.valid &&
+    createShortDescVal.valid &&
+    createCityVal.valid &&
+    createVenueVal.valid &&
+    createEventDateVal.valid &&
+    createEventTimeVal.valid &&
+    createSaleStartVal.valid &&
+    createSaleEndVal.valid &&
+    createEmailVal.valid &&
+    createPhoneVal.valid &&
+    createWebsiteVal.valid &&
+    createDescVal.valid &&
+    tiers.length > 0 &&
+    createTierValidators.every((tv) => tv.price.valid && tv.quantity.valid && tv.perks.valid);
+
+  const addTierPriceVal = validatePriceValue(newTierPrice, 'Price');
+  const addTierQtyVal = validateQuantityValue(newTierQty, 1, 1000000, 'Quantity');
+  const addTierPerksVal = validateOptionalText(newTierPerks, 'Included perks', 300, 1);
+  const isAddInventoryValid =
+    Boolean(selectedInventoryEvent) && addTierPriceVal.valid && addTierQtyVal.valid && addTierPerksVal.valid;
+
+  const newRuleTitleVal = validateRequiredText(newRuleTitle, 'Rule title', 2, 140);
+  const newRuleDescVal = validateRequiredText(newRuleDesc, 'Rule description', 5, 1500);
+  const newRuleMinAgeVal = validateNumberRange(newRuleMinAge, 0, 99, 'Minimum age');
+  const newRuleSortVal = validateNumberRange(newRuleSort, 0, 1000, 'Order');
+  const isCreateRuleValid =
+    Boolean(selectedRuleEvent) &&
+    newRuleTitleVal.valid &&
+    newRuleDescVal.valid &&
+    (newRuleCat !== 'age_restriction' || newRuleMinAgeVal.valid) &&
+    newRuleSortVal.valid;
+
+  const sellerNameVal = validateRequiredText(sellerName, 'Seller name / agency', 2, 120);
+  const sellerUidVal = validateOptionalUid(sellerUserId);
+  const sellerCommVal = validateNumberRange(sellerCommission, 0, 30, 'Commission %');
+  const isSellerInviteValid = sellerNameVal.valid && sellerUidVal.valid && sellerCommVal.valid;
+
+  const couponEventVal = validateRequiredText(couponEventId, 'Event', 1, 200);
+  const couponCodeVal = validateCouponCodeInput(couponCode, true);
+  const couponDiscVal = validateNumberRange(couponDiscount, 1, 100, 'Discount %');
+  const couponMaxUsesVal = validateQuantityValue(couponMaxUses, 1, 1000000, 'Max uses');
+  const isCouponValid =
+    couponEventVal.valid && couponCodeVal.valid && couponDiscVal.valid && couponMaxUsesVal.valid;
+
+  const availableWalletUsd = primaryWallet?.availableBalance ?? 0;
+  const rawPayoutVal = validateNumberRange(payoutAmount, 1, 1000000, 'Payout amount');
+  const payoutAmountVal =
+    primaryWallet && rawPayoutVal.valid && payoutAmount > availableWalletUsd
+      ? {
+          valid: false,
+          error: `Exceeds available wallet balance ($${availableWalletUsd.toFixed(2)}).`,
+          showSuccess: false,
+          showError: true,
+        }
+      : rawPayoutVal;
+  const payoutDestVal = validateRequiredText(payoutDest, 'Payout destination', 4, 80);
+  const isPayoutValid = Boolean(primaryWallet) && payoutAmountVal.valid && payoutDestVal.valid;
+
+  const editTitleVal = validateRequiredText(editTitle, 'Event title', 3, 160);
+  const editShortDescVal = validateOptionalText(editShortDesc, 'Short description', 320, 2);
+  const editCityVal = validateRequiredText(editCity, 'City', 2, 80);
+  const editVenueVal = validateRequiredText(editVenue, 'Venue', 2, 160);
+  const editDateVal = validateRequiredDate(editDate, 'Event date');
+  const editTimeVal = validateRequiredDate(editTime, 'Event time');
+  const editMinAgeVal = validateNumberRange(editMinAge, 0, 99, 'Minimum age');
+  const editEmailVal = validateEmail(editContactEmail, false, 'Contact email');
+  const editPhoneVal = validatePhone(editContactPhone, false, 'Contact phone');
+  const editWebsiteVal = validateWebsiteUrl(editContactWebsite, false);
+  const editDescVal = validateRequiredText(editDesc, 'Full event description', 10, 4000);
+  const isEditEventValid =
+    editTitleVal.valid &&
+    editShortDescVal.valid &&
+    editCityVal.valid &&
+    editVenueVal.valid &&
+    editDateVal.valid &&
+    editTimeVal.valid &&
+    editMinAgeVal.valid &&
+    editEmailVal.valid &&
+    editPhoneVal.valid &&
+    editWebsiteVal.valid &&
+    editDescVal.valid;
+
+  const submitNewEvent = async (targetStatus: 'published' | 'draft') => {
+    setStatusMsg('');
+    setErrorMsg('');
+    setLastPublishedEventId(null);
+
+    if (!isCreateEventValid) {
+      setErrorMsg('Please fix all highlighted required fields before saving or publishing.');
       return;
     }
+
+    const cleanTitle = title.trim();
+    const cleanCity = city.trim();
+    const cleanVenue = venue.trim();
+    const cleanDesc = description.trim();
+
     const taxRate = countries.find((c) => c.id === country)?.taxRatePct ?? 0;
     const gallery = Array.from(new Set([posterUrl, ...selectedGalleryUrls])).slice(0, 8);
     const participatingTeams = parseCommaList(teamsInput, 24);
     const highlights = parseCommaList(highlightsInput, 16);
     const prohibitedItems = parseCommaList(prohibitedItemsInit, 20);
 
-    const eventId = await createEventWithTiers(
-      {
-        organizerId: firebaseUser.uid,
-        organizerName: profile.fullName,
-        title: title.trim(),
-        shortDescription: shortDescription.trim().slice(0, 320),
-        categoryGroup,
-        category,
-        description: description.trim(),
-        posterUrl,
-        galleryUrls: gallery,
-        participatingTeams,
-        highlights,
-        country,
-        city: city.trim(),
-        venue: venue.trim(),
-        eventDate,
-        eventTime,
-        doorsOpenTime: doorsOpenTime.trim(),
-        saleStartDate,
-        saleEndDate,
-        baseCurrency: 'USD',
-        basePrice: Math.min(...tiers.map((tierItem) => tierItem.price)),
-        totalQuantity: tiers.reduce((sum, tierItem) => sum + tierItem.quantity, 0),
-        status: 'published',
-        featured: false,
-        trending: true,
-        refundPolicy,
-        minimumAge,
-        ageRestrictionNote: ageRestrictionNote.trim().slice(0, 200),
-        contactEmail: (contactEmail.trim() || profile.email || '').slice(0, 200),
-        contactPhone: contactPhone.trim().slice(0, 40),
-        contactWebsite: contactWebsite.trim().slice(0, 300),
-        taxRatePct: taxRate,
-        licenseCode: `${country}-ORG-${Math.floor(100 + Math.random() * 900)}`,
-        ratingAvg: 5,
-        reviewCount: 0,
-      },
-      tiers,
-      {
-        transferAllowed: transferAllowedInit,
-        prohibitedItems,
+    setPublishingEvent(true);
+    try {
+      const eventId = await createEventWithTiers(
+        {
+          organizerId: firebaseUser.uid,
+          organizerName: profile.fullName,
+          title: cleanTitle,
+          shortDescription: shortDescription.trim().slice(0, 320),
+          categoryGroup,
+          category,
+          description: cleanDesc,
+          posterUrl,
+          galleryUrls: gallery,
+          participatingTeams,
+          highlights,
+          country,
+          city: cleanCity,
+          venue: cleanVenue,
+          eventDate,
+          eventTime,
+          doorsOpenTime: doorsOpenTime.trim(),
+          saleStartDate,
+          saleEndDate,
+          baseCurrency: 'USD',
+          basePrice: Math.min(...tiers.map((tierItem) => tierItem.price)),
+          totalQuantity: tiers.reduce((sum, tierItem) => sum + tierItem.quantity, 0),
+          status: targetStatus,
+          featured: false,
+          trending: true,
+          refundPolicy,
+          minimumAge,
+          ageRestrictionNote: ageRestrictionNote.trim().slice(0, 200),
+          contactEmail: (contactEmail.trim() || profile.email || '').slice(0, 200),
+          contactPhone: contactPhone.trim().slice(0, 40),
+          contactWebsite: contactWebsite.trim().slice(0, 300),
+          taxRatePct: taxRate,
+          licenseCode: `${country}-ORG-${Math.floor(100 + Math.random() * 900)}`,
+          ratingAvg: 5,
+          reviewCount: 0,
+        },
+        tiers,
+        {
+          transferAllowed: transferAllowedInit,
+          prohibitedItems,
+        }
+      );
+
+      if (targetStatus === 'published') {
+        setLastPublishedEventId(eventId);
+        setStatusMsg(
+          `Event "${cleanTitle}" published with ${tiers.reduce((s, tItem) => s + tItem.quantity, 0).toLocaleString()} tickets and 5 policies. It is now live on Explore.`
+        );
+      } else {
+        setStatusMsg(`Draft "${cleanTitle}" saved with initial inventory. Publish it anytime from Events or Inventory.`);
       }
-    );
-    setStatusMsg(`Event "${title}" published with 5 default policies (${eventId}).`);
-    setTitle('');
-    setShortDescription('');
-    setDescription('');
-    setVenue('');
-    setTeamsInput('');
-    setHighlightsInput('');
-    setSelectedRuleEventId(eventId);
-    setTab('events');
-    await loadAll();
+
+      setTitle('');
+      setShortDescription('');
+      setDescription('');
+      setVenue('');
+      setTeamsInput('');
+      setHighlightsInput('');
+      setTiers([
+        { name: 'General Admission', price: 25, quantity: 500, perks: 'Standard Seated Entry' },
+        { name: 'Free Entry', price: 0, quantity: 100, perks: 'Community Guest Pass' },
+      ]);
+      setSelectedRuleEventId(eventId);
+      setSelectedInventoryEventId(eventId);
+      setTab('events');
+      await loadAll();
+      await loadInventoryForSelected(eventId);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    } finally {
+      setPublishingEvent(false);
+    }
+  };
+
+  const handleCreateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitNewEvent('published');
+  };
+
+  const handleChangeEventStatus = async (evt: EventItem, nextStatus: EventItem['status']) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    setLastPublishedEventId(null);
+    setUpdatingEventId(evt.id);
+    try {
+      await updateEventStatus(evt.id, nextStatus);
+      if (nextStatus === 'published') {
+        setLastPublishedEventId(evt.id);
+        setStatusMsg(`Event "${evt.title}" published successfully and is now visible on Explore.`);
+      } else {
+        setStatusMsg(`Event "${evt.title}" updated to ${nextStatus}.`);
+      }
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    } finally {
+      setUpdatingEventId(null);
+    }
   };
 
   const openEditModal = (evt: EventItem) => {
@@ -398,32 +659,37 @@ export function OrganizerDashboard() {
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingEvent) return;
-    await updateEventDetails(editingEvent.id, {
-      title: editTitle.trim(),
-      shortDescription: editShortDesc.trim().slice(0, 320),
-      categoryGroup: editCategoryGroup,
-      category: editCategory,
-      posterUrl: editPosterUrl.trim(),
-      galleryUrls: Array.from(new Set([editPosterUrl.trim(), ...editGalleryUrls].filter(Boolean))).slice(0, 8),
-      participatingTeams: parseCommaList(editTeamsInput, 24),
-      highlights: parseCommaList(editHighlightsInput, 16),
-      city: editCity.trim(),
-      venue: editVenue.trim(),
-      eventDate: editDate,
-      eventTime: editTime,
-      doorsOpenTime: editDoorsOpen.trim(),
-      minimumAge: Math.max(0, Math.min(99, editMinAge)),
-      ageRestrictionNote: editAgeNote.trim().slice(0, 200),
-      contactEmail: editContactEmail.trim().slice(0, 200),
-      contactPhone: editContactPhone.trim().slice(0, 40),
-      contactWebsite: editContactWebsite.trim().slice(0, 300),
-      description: editDesc.trim(),
-      refundPolicy: editPolicy,
-    });
-    setStatusMsg(`Updated event description and metadata for "${editTitle}".`);
-    setEditingEvent(null);
-    await loadAll();
+    if (!editingEvent || !isEditEventValid) return;
+    setErrorMsg('');
+    try {
+      await updateEventDetails(editingEvent.id, {
+        title: editTitle.trim(),
+        shortDescription: editShortDesc.trim().slice(0, 320),
+        categoryGroup: editCategoryGroup,
+        category: editCategory,
+        posterUrl: editPosterUrl.trim(),
+        galleryUrls: Array.from(new Set([editPosterUrl.trim(), ...editGalleryUrls].filter(Boolean))).slice(0, 8),
+        participatingTeams: parseCommaList(editTeamsInput, 24),
+        highlights: parseCommaList(editHighlightsInput, 16),
+        city: editCity.trim(),
+        venue: editVenue.trim(),
+        eventDate: editDate,
+        eventTime: editTime,
+        doorsOpenTime: editDoorsOpen.trim(),
+        minimumAge: Number.isFinite(editMinAge) ? Math.max(0, Math.min(99, Math.floor(editMinAge))) : 0,
+        ageRestrictionNote: editAgeNote.trim().slice(0, 200),
+        contactEmail: editContactEmail.trim().slice(0, 200),
+        contactPhone: editContactPhone.trim().slice(0, 40),
+        contactWebsite: editContactWebsite.trim().slice(0, 300),
+        description: editDesc.trim(),
+        refundPolicy: editPolicy,
+      });
+      setStatusMsg(`Updated event description and metadata for "${editTitle}".`);
+      setEditingEvent(null);
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    }
   };
 
   const openRulesForEvent = (evtId: string) => {
@@ -431,31 +697,146 @@ export function OrganizerDashboard() {
     setTab('rules');
   };
 
-  const handleCreateRule = async (e: React.FormEvent) => {
+  const openInventoryForEvent = (evtId: string) => {
+    setErrorMsg('');
+    setEditingTierId(null);
+    setSelectedInventoryEventId(evtId);
+    setTab('inventory');
+    loadInventoryForSelected(evtId);
+  };
+
+  const handleAddInventoryTier = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedRuleEvent || !newRuleTitle.trim() || newRuleDesc.trim().length < 5) {
-      setStatusMsg('Rule title (min 2 chars) and description (min 5 chars) are required.');
+    if (!selectedInventoryEvent) return;
+    setStatusMsg('');
+    setErrorMsg('');
+
+    if (!Number.isFinite(newTierPrice) || newTierPrice < 0) {
+      setErrorMsg('Ticket price must be $0.00 or higher.');
       return;
     }
-    await createEventRule({
-      eventId: selectedRuleEvent.id,
-      organizerId: selectedRuleEvent.organizerId,
-      category: newRuleCat,
-      title: newRuleTitle.trim(),
-      description: newRuleDesc.trim(),
-      ...(newRuleCat === 'age_restriction' ? { minimumAge: newRuleMinAge } : {}),
-      ...(newRuleCat === 'ticket_transfer' ? { transferAllowed: newRuleTransferAllowed } : {}),
-      ...(newRuleCat === 'prohibited_safety'
-        ? { prohibitedItems: parseCommaList(newRuleProhibited, 20) }
-        : {}),
-      mandatory: newRuleMandatory,
-      sortOrder: newRuleSort,
-    });
-    setNewRuleTitle('');
-    setNewRuleDesc('');
-    setNewRuleProhibited('');
-    setStatusMsg(`Added new rule under ${getRuleCategoryLabel(newRuleCat, language)}.`);
-    await loadRulesForSelected(selectedRuleEvent.id);
+    if (!Number.isInteger(newTierQty) || newTierQty < 1) {
+      setErrorMsg('Ticket quantity must be a whole number of at least 1.');
+      return;
+    }
+
+    setInventorySaving(true);
+    try {
+      const created = await createTicketTypeInventory({
+        eventId: selectedInventoryEvent.id,
+        name: newTierName,
+        price: newTierPrice,
+        currency: selectedInventoryEvent.baseCurrency || 'USD',
+        quantity: newTierQty,
+        perks: newTierPerks,
+      });
+      setStatusMsg(`Added ${created.quantity.toLocaleString()}x "${created.name}" tickets to "${selectedInventoryEvent.title}".`);
+      setNewTierPerks('Standard Gate Entry');
+      await Promise.all([loadInventoryForSelected(selectedInventoryEvent.id), loadAll()]);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    } finally {
+      setInventorySaving(false);
+    }
+  };
+
+  const startEditInventoryTier = (tier: TicketType) => {
+    setErrorMsg('');
+    setEditingTierId(tier.id);
+    setEditTierName(tier.name);
+    setEditTierPrice(tier.price);
+    setEditTierQty(tier.quantity);
+    setEditTierPerks(tier.perks || '');
+  };
+
+  const handleSaveInventoryTier = async (tier: TicketType) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    if (!Number.isFinite(editTierPrice) || editTierPrice < 0) {
+      setErrorMsg('Ticket price must be 0 or higher.');
+      return;
+    }
+    if (!Number.isInteger(editTierQty) || editTierQty < 1) {
+      setErrorMsg('Ticket quantity must be a whole number of at least 1.');
+      return;
+    }
+    if (editTierQty < tier.sold) {
+      setErrorMsg(`Quantity cannot be lower than already sold tickets (${tier.sold}).`);
+      return;
+    }
+
+    setInventorySaving(true);
+    try {
+      await updateTicketTypeInventory(tier.id, {
+        name: editTierName,
+        price: editTierPrice,
+        quantity: editTierQty,
+        perks: editTierPerks,
+      });
+      setEditingTierId(null);
+      setStatusMsg(`Updated "${editTierName}" inventory (${editTierQty.toLocaleString()} total, ${Math.max(0, editTierQty - tier.sold).toLocaleString()} remaining).`);
+      await Promise.all([loadInventoryForSelected(tier.eventId), loadAll()]);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    } finally {
+      setInventorySaving(false);
+    }
+  };
+
+  const handleDeleteInventoryTier = async (tier: TicketType) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    if (tier.sold > 0) {
+      setErrorMsg(`Cannot delete "${tier.name}" because ${tier.sold} ticket(s) have already been sold.`);
+      return;
+    }
+    if (inventoryTiers.length <= 1) {
+      setErrorMsg('An event must keep at least one ticket type. Add another tier before deleting this one.');
+      return;
+    }
+
+    setInventorySaving(true);
+    try {
+      await deleteTicketTypeInventory(tier.id, tier.eventId);
+      setStatusMsg(`Deleted ticket type "${tier.name}" and updated event inventory.`);
+      await Promise.all([loadInventoryForSelected(tier.eventId), loadAll()]);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    } finally {
+      setInventorySaving(false);
+    }
+  };
+
+  const handleCreateRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    if (!selectedRuleEvent || !newRuleTitle.trim() || newRuleDesc.trim().length < 5) {
+      setErrorMsg('Rule title (min 2 chars) and description (min 5 chars) are required.');
+      return;
+    }
+    try {
+      await createEventRule({
+        eventId: selectedRuleEvent.id,
+        organizerId: selectedRuleEvent.organizerId,
+        category: newRuleCat,
+        title: newRuleTitle.trim(),
+        description: newRuleDesc.trim(),
+        ...(newRuleCat === 'age_restriction' ? { minimumAge: newRuleMinAge } : {}),
+        ...(newRuleCat === 'ticket_transfer' ? { transferAllowed: newRuleTransferAllowed } : {}),
+        ...(newRuleCat === 'prohibited_safety'
+          ? { prohibitedItems: parseCommaList(newRuleProhibited, 20) }
+          : {}),
+        mandatory: newRuleMandatory,
+        sortOrder: newRuleSort,
+      });
+      setNewRuleTitle('');
+      setNewRuleDesc('');
+      setNewRuleProhibited('');
+      setStatusMsg(`Added new rule under ${getRuleCategoryLabel(newRuleCat, language)}.`);
+      await loadRulesForSelected(selectedRuleEvent.id);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    }
   };
 
   const startEditRule = (r: EventRule) => {
@@ -471,33 +852,48 @@ export function OrganizerDashboard() {
 
   const handleSaveRuleEdit = async (ruleId: string) => {
     if (!editRuleTitle.trim() || editRuleDesc.trim().length < 5) return;
-    await updateEventRule(ruleId, {
-      category: editRuleCat,
-      title: editRuleTitle.trim(),
-      description: editRuleDesc.trim(),
-      ...(editRuleCat === 'age_restriction' ? { minimumAge: editRuleMinAge } : {}),
-      ...(editRuleCat === 'ticket_transfer' ? { transferAllowed: editRuleTransfer } : {}),
-      ...(editRuleCat === 'prohibited_safety'
-        ? { prohibitedItems: parseCommaList(editRuleProhibited, 20) }
-        : {}),
-      mandatory: editRuleMandatory,
-    });
-    setEditingRuleId(null);
-    setStatusMsg('Updated event rule.');
-    if (selectedRuleEventId) await loadRulesForSelected(selectedRuleEventId);
+    setErrorMsg('');
+    try {
+      await updateEventRule(ruleId, {
+        category: editRuleCat,
+        title: editRuleTitle.trim(),
+        description: editRuleDesc.trim(),
+        ...(editRuleCat === 'age_restriction' ? { minimumAge: editRuleMinAge } : {}),
+        ...(editRuleCat === 'ticket_transfer' ? { transferAllowed: editRuleTransfer } : {}),
+        ...(editRuleCat === 'prohibited_safety'
+          ? { prohibitedItems: parseCommaList(editRuleProhibited, 20) }
+          : {}),
+        mandatory: editRuleMandatory,
+      });
+      setEditingRuleId(null);
+      setStatusMsg('Updated event rule.');
+      if (selectedRuleEventId) await loadRulesForSelected(selectedRuleEventId);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    }
   };
 
   const handleDeleteRule = async (ruleId: string) => {
-    await deleteEventRule(ruleId);
-    setStatusMsg('Deleted event rule.');
-    if (selectedRuleEventId) await loadRulesForSelected(selectedRuleEventId);
+    setErrorMsg('');
+    try {
+      await deleteEventRule(ruleId);
+      setStatusMsg('Deleted event rule.');
+      if (selectedRuleEventId) await loadRulesForSelected(selectedRuleEventId);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    }
   };
 
   const handleLoadDefaultRules = async () => {
     if (!selectedRuleEvent) return;
-    await applyDefaultRulesTemplate(selectedRuleEvent);
-    setStatusMsg(`Loaded 5-category default rules for "${selectedRuleEvent.title}".`);
-    await loadRulesForSelected(selectedRuleEvent.id);
+    setErrorMsg('');
+    try {
+      await applyDefaultRulesTemplate(selectedRuleEvent);
+      setStatusMsg(`Loaded 5-category default rules for "${selectedRuleEvent.title}".`);
+      await loadRulesForSelected(selectedRuleEvent.id);
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    }
   };
 
   const handleExportCsv = () => {
@@ -518,14 +914,20 @@ export function OrganizerDashboard() {
   };
 
   const handleRefundAction = async (ref: RefundRecord, nextStatus: 'approved' | 'rejected') => {
-    await approveOrRejectRefundWithBookingSync(ref, nextStatus);
-    setStatusMsg(`Refund ${ref.id} marked ${nextStatus}.`);
-    await loadAll();
+    setErrorMsg('');
+    try {
+      await approveOrRejectRefundWithBookingSync(ref, nextStatus);
+      setStatusMsg(`Refund ${ref.id} marked ${nextStatus}.`);
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    }
   };
 
   const handlePayoutSubmit = async () => {
+    setErrorMsg('');
     if (!primaryWallet) {
-      setStatusMsg('Create an event or complete a booking first to initialize your organizer wallet.');
+      setErrorMsg('Create an event or complete a booking first to initialize your organizer wallet.');
       return;
     }
     try {
@@ -540,7 +942,7 @@ export function OrganizerDashboard() {
       setStatusMsg('Payout request submitted for Admin & Fraud clearance.');
       await loadAll();
     } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : 'Payout request failed.');
+      setErrorMsg(extractReadableError(err));
     }
   };
 
@@ -572,7 +974,10 @@ export function OrganizerDashboard() {
           </button>
           <button
             type="button"
-            onClick={() => setTab('create')}
+            onClick={() => {
+              setErrorMsg('');
+              setTab('create');
+            }}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#2563EB] text-white rounded-lg hover:bg-blue-700 cursor-pointer"
           >
             <PlusCircle className="w-3.5 h-3.5" />
@@ -580,6 +985,28 @@ export function OrganizerDashboard() {
           </button>
         </div>
       </div>
+
+      {accountDiag && !accountDiag.canCreateEvents && (
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="space-y-1">
+            <div className="font-bold flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+              Organizer Authorization Status: {accountDiag.organizerApprovalStatus !== 'none' ? accountDiag.organizerApprovalStatus.toUpperCase() : accountDiag.assignedRole.toUpperCase()}
+            </div>
+            <p className="text-amber-900">
+              {accountDiag.blockers[0] ||
+                'Your account requires Event Organizer role and Super Admin approval before creating or publishing events.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveView('profile')}
+            className="px-3.5 py-2 bg-[#09142B] text-white font-semibold rounded-lg hover:bg-slate-800 cursor-pointer shrink-0"
+          >
+            Check Profile & Diagnostics
+          </button>
+        </div>
+      )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -602,6 +1029,7 @@ export function OrganizerDashboard() {
           [
             { id: 'events', label: 'Events' },
             { id: 'create', label: 'Create Event' },
+            { id: 'inventory', label: 'Inventory' },
             { id: 'rules', label: t(language, 'manageEventRules') },
             { id: 'reports', label: 'Sales Reports' },
             { id: 'players', label: `Participants (${players.length})` },
@@ -614,7 +1042,10 @@ export function OrganizerDashboard() {
           <button
             key={tKey.id}
             type="button"
-            onClick={() => setTab(tKey.id)}
+            onClick={() => {
+              setErrorMsg('');
+              setTab(tKey.id);
+            }}
             className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer ${
               tab === tKey.id ? 'bg-[#09142B] text-white' : 'text-slate-600 hover:text-[#09142B]'
             }`}
@@ -624,8 +1055,68 @@ export function OrganizerDashboard() {
         ))}
       </div>
 
+      {errorMsg && (
+        <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            <span>{errorMsg}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveView('profile')}
+              className="px-2.5 py-1 bg-white border border-red-200 text-red-800 hover:bg-red-100 rounded font-semibold cursor-pointer"
+            >
+              Check Auth & Role Diagnostics
+            </button>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              aria-label="Dismiss error"
+              className="text-red-500 hover:text-red-800 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {statusMsg && (
-        <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-[#09142B]">{statusMsg}</div>
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{statusMsg}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {lastPublishedEventId && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openEventDetail(lastPublishedEventId)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#09142B] text-white rounded font-semibold hover:bg-slate-800 cursor-pointer"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  View Event
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('explore')}
+                  className="px-2.5 py-1 bg-[#2563EB] text-white rounded font-semibold hover:bg-blue-700 cursor-pointer"
+                >
+                  Open Explore
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setStatusMsg('')}
+              aria-label="Dismiss notice"
+              className="text-emerald-600 hover:text-emerald-900 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
       )}
 
       {tab === 'events' && (
@@ -649,70 +1140,503 @@ export function OrganizerDashboard() {
                   </td>
                 </tr>
               ) : (
-                manageableEvents.map((evt) => (
-                  <tr key={evt.id} className="hover:bg-slate-50">
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-[#09142B]">{evt.title}</div>
-                      {evt.shortDescription && (
-                        <div className="text-xs text-slate-500 truncate max-w-xs">{evt.shortDescription}</div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-slate-600">{evt.city}, {evt.country}</td>
-                    <td className="py-3 px-4 font-mono text-xs">{evt.eventDate}</td>
-                    <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">
-                      {evt.soldQuantity} / {evt.totalQuantity}
-                    </td>
-                    <td className="py-3 px-4 capitalize text-xs font-semibold">{evt.status}</td>
-                    <td className="py-3 px-4 text-end space-x-3 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(evt)}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
-                      >
-                        <Edit3 className="w-3 h-3" />
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openRulesForEvent(evt.id)}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#09142B] hover:text-[#2563EB] hover:underline cursor-pointer"
-                      >
-                        <ShieldCheck className="w-3 h-3" />
-                        Rules
-                      </button>
-                      {evt.status !== 'published' && (
+                manageableEvents.map((evt) => {
+                  const remaining = Math.max(0, evt.totalQuantity - evt.soldQuantity);
+                  const isBusy = updatingEventId === evt.id;
+                  return (
+                    <tr key={evt.id} className="hover:bg-slate-50">
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-[#09142B]">{evt.title}</div>
+                        {evt.shortDescription && (
+                          <div className="text-xs text-slate-500 truncate max-w-xs">{evt.shortDescription}</div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600">{evt.city}, {evt.country}</td>
+                      <td className="py-3 px-4 font-mono text-xs">{evt.eventDate}</td>
+                      <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">
+                        <div>{evt.soldQuantity.toLocaleString()} / {evt.totalQuantity.toLocaleString()}</div>
+                        <div className="text-[11px] text-slate-500">{remaining.toLocaleString()} left</div>
+                      </td>
+                      <td className="py-3 px-4 capitalize text-xs font-semibold">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-[11px] ${
+                            evt.status === 'published'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : evt.status === 'paused'
+                                ? 'bg-amber-50 text-amber-700'
+                                : evt.status === 'cancelled'
+                                  ? 'bg-red-50 text-red-700'
+                                  : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {evt.status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-end space-x-3 whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => updateEventStatus(evt.id, 'published').then(loadAll)}
-                          className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                          onClick={() => openInventoryForEvent(evt.id)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#09142B] hover:text-[#2563EB] hover:underline cursor-pointer"
                         >
-                          Publish
+                          <Ticket className="w-3 h-3" />
+                          Inventory
                         </button>
-                      )}
-                      {evt.status === 'published' && (
                         <button
                           type="button"
-                          onClick={() => updateEventStatus(evt.id, 'paused').then(loadAll)}
-                          className="text-xs font-semibold text-amber-700 hover:underline cursor-pointer"
+                          onClick={() => openEditModal(evt)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
                         >
-                          Pause
+                          <Edit3 className="w-3 h-3" />
+                          Edit
                         </button>
-                      )}
-                      {evt.status !== 'cancelled' && (
                         <button
                           type="button"
-                          onClick={() => updateEventStatus(evt.id, 'cancelled').then(loadAll)}
-                          className="text-xs font-semibold text-red-600 hover:underline cursor-pointer"
+                          onClick={() => openRulesForEvent(evt.id)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#09142B] hover:text-[#2563EB] hover:underline cursor-pointer"
                         >
-                          Cancel
+                          <ShieldCheck className="w-3 h-3" />
+                          Rules
                         </button>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                        {evt.status === 'published' && (
+                          <button
+                            type="button"
+                            onClick={() => openEventDetail(evt.id)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 hover:text-[#2563EB] hover:underline cursor-pointer"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            View
+                          </button>
+                        )}
+                        {evt.status !== 'published' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleChangeEventStatus(evt, 'published')}
+                            className="text-xs font-semibold text-emerald-700 hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            {isBusy ? 'Publishing...' : 'Publish'}
+                          </button>
+                        )}
+                        {evt.status === 'published' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleChangeEventStatus(evt, 'paused')}
+                            className="text-xs font-semibold text-amber-700 hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            Pause
+                          </button>
+                        )}
+                        {evt.status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleChangeEventStatus(evt, 'cancelled')}
+                            className="text-xs font-semibold text-red-600 hover:underline disabled:opacity-50 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {tab === 'inventory' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex-1 min-w-[240px]">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Select Event to Manage Ticket Inventory
+              </label>
+              <select
+                value={selectedInventoryEventId}
+                onChange={(e) => {
+                  setEditingTierId(null);
+                  setSelectedInventoryEventId(e.target.value);
+                }}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+              >
+                {manageableEvents.length === 0 ? (
+                  <option value="">No events available — create an event first</option>
+                ) : (
+                  manageableEvents.map((evt) => (
+                    <option key={evt.id} value={evt.id}>
+                      {evt.title} ({evt.city}, {evt.country}) — {evt.status.toUpperCase()}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            {selectedInventoryEvent && (
+              <div className="flex items-center gap-2">
+                <span className="px-2.5 py-1 text-xs font-semibold uppercase rounded bg-slate-100 text-[#09142B]">
+                  {selectedInventoryEvent.status}
+                </span>
+                {selectedInventoryEvent.status !== 'published' && (
+                  <button
+                    type="button"
+                    disabled={updatingEventId === selectedInventoryEvent.id}
+                    onClick={() => handleChangeEventStatus(selectedInventoryEvent, 'published')}
+                    className="px-4 py-2 text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer"
+                  >
+                    {updatingEventId === selectedInventoryEvent.id ? 'Publishing...' : 'Publish Event'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {selectedInventoryEvent && (
+            <>
+              {(() => {
+                const totalCap = inventoryTiers.reduce((s, item) => s + item.quantity, 0);
+                const totalSold = inventoryTiers.reduce((s, item) => s + item.sold, 0);
+                const totalAvail = Math.max(0, totalCap - totalSold);
+                const minPrice =
+                  inventoryTiers.length > 0 ? Math.min(...inventoryTiers.map((item) => item.price)) : selectedInventoryEvent.basePrice;
+                return (
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-white border border-slate-200 rounded-xl p-4">
+                      <div className="text-xs text-slate-500">Total Capacity</div>
+                      <div className="font-mono tabular-nums text-xl font-bold text-[#09142B] mt-1">
+                        {totalCap.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl p-4">
+                      <div className="text-xs text-slate-500">Tickets Sold</div>
+                      <div className="font-mono tabular-nums text-xl font-bold text-[#2563EB] mt-1">
+                        {totalSold.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl p-4">
+                      <div className="text-xs text-slate-500">Remaining Available</div>
+                      <div className="font-mono tabular-nums text-xl font-bold text-emerald-700 mt-1">
+                        {totalAvail.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded-xl p-4">
+                      <div className="text-xs text-slate-500">Starting Price</div>
+                      <div className="font-mono tabular-nums text-xl font-bold text-[#09142B] mt-1">
+                        {minPrice === 0 ? 'Free ($0.00)' : formatCurrencyValue(minPrice, selectedCurrency, currencies)}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="grid lg:grid-cols-12 gap-6 items-start">
+                {/* Add New Ticket Tier Form */}
+                <form
+                  onSubmit={handleAddInventoryTier}
+                  className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+                >
+                  <div className="flex items-center gap-2 font-display text-base font-bold text-[#09142B]">
+                    <Layers className="w-4 h-4 text-[#2563EB]" />
+                    Add Ticket Type
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Ticket Category</label>
+                    <select
+                      value={newTierName}
+                      onChange={(e) => setNewTierName(e.target.value as TicketTierName)}
+                      className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                    >
+                      {TIER_NAMES.map((tn) => (
+                        <option key={tn} value={tn}>
+                          {tn}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Price (USD) <RequiredMark />
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          required
+                          value={Number.isNaN(newTierPrice) ? '' : newTierPrice}
+                          onChange={(e) =>
+                            setNewTierPrice(e.target.value === '' ? Number.NaN : Number(e.target.value))
+                          }
+                          className={getValidatedInputClass(
+                            addTierPriceVal,
+                            'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                          )}
+                        />
+                        <FieldStatusIcon validation={addTierPriceVal} />
+                      </div>
+                      <FieldErrorText validation={addTierPriceVal} />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-600 mb-1">
+                        Quantity <RequiredMark />
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          min={1}
+                          step={1}
+                          required
+                          value={Number.isNaN(newTierQty) ? '' : newTierQty}
+                          onChange={(e) =>
+                            setNewTierQty(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                          }
+                          className={getValidatedInputClass(
+                            addTierQtyVal,
+                            'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                          )}
+                        />
+                        <FieldStatusIcon validation={addTierQtyVal} />
+                      </div>
+                      <FieldErrorText validation={addTierQtyVal} />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-600 mb-1">Included Access & Perks</label>
+                    <div className="relative">
+                      <input
+                        value={newTierPerks}
+                        onChange={(e) => setNewTierPerks(e.target.value)}
+                        placeholder="e.g. Priority Gate Entry + Lounge Access"
+                        className={getValidatedInputClass(addTierPerksVal)}
+                      />
+                      <FieldStatusIcon validation={addTierPerksVal} />
+                    </div>
+                    <FieldErrorText validation={addTierPerksVal} />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={inventorySaving || !isAddInventoryValid}
+                    className="w-full py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    {inventorySaving ? 'Saving Inventory...' : 'Add Ticket Type'}
+                  </button>
+                </form>
+
+                {/* Existing Ticket Inventory Table / Cards */}
+                <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                    <h3 className="font-display text-base font-bold text-[#09142B]">
+                      Ticket Inventory ({inventoryTiers.length} tiers)
+                    </h3>
+                    <span className="text-xs text-slate-500 truncate max-w-[240px]">
+                      {selectedInventoryEvent.title}
+                    </span>
+                  </div>
+
+                  {inventoryLoading ? (
+                    <p className="text-sm text-slate-500">Loading ticket inventory...</p>
+                  ) : inventoryTiers.length === 0 ? (
+                    <p className="text-sm text-slate-500">
+                      No ticket types found for this event yet. Add your first ticket tier on the left.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {inventoryTiers.map((tier) => {
+                        const remaining = Math.max(0, tier.quantity - tier.sold);
+                        const isEditing = editingTierId === tier.id;
+                        return (
+                          <div key={tier.id} className="p-4 border border-slate-200 rounded-lg space-y-3">
+                            {isEditing ? (() => {
+                              const editTierPriceVal = validatePriceValue(editTierPrice, 'Price');
+                              const editTierQtyVal = validateQuantityValue(
+                                editTierQty,
+                                Math.max(1, tier.sold),
+                                1000000,
+                                'Quantity'
+                              );
+                              const editTierPerksVal = validateOptionalText(editTierPerks, 'Included perks', 300, 1);
+                              const isEditTierValid =
+                                editTierPriceVal.valid && editTierQtyVal.valid && editTierPerksVal.valid;
+                              return (
+                                <div className="space-y-3 text-xs">
+                                  <div className="grid sm:grid-cols-3 gap-2">
+                                    <select
+                                      value={editTierName}
+                                      onChange={(e) => setEditTierName(e.target.value as TicketTierName)}
+                                      className="px-2.5 py-1.5 border border-emerald-500 rounded-md focus:outline-none"
+                                    >
+                                      {TIER_NAMES.map((tn) => (
+                                        <option key={tn} value={tn}>
+                                          {tn}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <div>
+                                      <div className="relative">
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          step="0.01"
+                                          value={Number.isNaN(editTierPrice) ? '' : editTierPrice}
+                                          onChange={(e) =>
+                                            setEditTierPrice(e.target.value === '' ? Number.NaN : Number(e.target.value))
+                                          }
+                                          placeholder="Price USD"
+                                          className={getValidatedInputClass(
+                                            editTierPriceVal,
+                                            'w-full px-2.5 py-1.5 font-mono border rounded-md focus:outline-none transition-colors'
+                                          )}
+                                        />
+                                        <FieldStatusIcon validation={editTierPriceVal} />
+                                      </div>
+                                      <FieldErrorText validation={editTierPriceVal} />
+                                    </div>
+                                    <div>
+                                      <div className="relative">
+                                        <input
+                                          type="number"
+                                          min={Math.max(1, tier.sold)}
+                                          step={1}
+                                          value={Number.isNaN(editTierQty) ? '' : editTierQty}
+                                          onChange={(e) =>
+                                            setEditTierQty(
+                                              e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value))
+                                            )
+                                          }
+                                          placeholder="Quantity"
+                                          className={getValidatedInputClass(
+                                            editTierQtyVal,
+                                            'w-full px-2.5 py-1.5 font-mono border rounded-md focus:outline-none transition-colors'
+                                          )}
+                                        />
+                                        <FieldStatusIcon validation={editTierQtyVal} />
+                                      </div>
+                                      <FieldErrorText validation={editTierQtyVal} />
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="relative">
+                                      <input
+                                        value={editTierPerks}
+                                        onChange={(e) => setEditTierPerks(e.target.value)}
+                                        placeholder="Included perks"
+                                        className={getValidatedInputClass(
+                                          editTierPerksVal,
+                                          'w-full px-2.5 py-1.5 border rounded-md focus:outline-none transition-colors'
+                                        )}
+                                      />
+                                      <FieldStatusIcon validation={editTierPerksVal} />
+                                    </div>
+                                    <FieldErrorText validation={editTierPerksVal} />
+                                  </div>
+                                  <div className="flex items-center justify-between text-[11px] text-slate-500">
+                                    <span>Already sold: {tier.sold.toLocaleString()} (minimum quantity)</span>
+                                    <div className="flex gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingTierId(null)}
+                                        className="px-3 py-1 border border-slate-200 rounded-md cursor-pointer"
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={inventorySaving || !isEditTierValid}
+                                        onClick={() => handleSaveInventoryTier(tier)}
+                                        className="px-3 py-1 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-semibold rounded-md cursor-pointer"
+                                      >
+                                        {inventorySaving ? 'Saving...' : 'Save Tier'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })() : (
+                              <>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div>
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-bold text-sm text-[#09142B]">{tier.name}</span>
+                                      <span
+                                        className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                                          remaining === 0
+                                            ? 'bg-red-50 text-red-700'
+                                            : remaining <= 10
+                                              ? 'bg-amber-50 text-amber-800'
+                                              : 'bg-emerald-50 text-emerald-700'
+                                        }`}
+                                      >
+                                        {remaining === 0 ? 'Sold Out' : `${remaining.toLocaleString()} available`}
+                                      </span>
+                                    </div>
+                                    <div className="text-xs text-slate-500 mt-0.5">
+                                      {tier.perks || 'Standard event admission'}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-3 text-xs">
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditInventoryTier(tier)}
+                                      className="inline-flex items-center gap-1 font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                                    >
+                                      <Edit3 className="w-3 h-3" />
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={inventorySaving || tier.sold > 0 || inventoryTiers.length <= 1}
+                                      title={
+                                        tier.sold > 0
+                                          ? 'Cannot delete a tier with sold tickets'
+                                          : inventoryTiers.length <= 1
+                                            ? 'Keep at least one ticket tier on an event'
+                                            : 'Delete ticket type'
+                                      }
+                                      onClick={() => handleDeleteInventoryTier(tier)}
+                                      className="inline-flex items-center gap-1 font-semibold text-red-600 hover:underline disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      Delete
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="grid grid-cols-4 gap-2 pt-2 border-t border-slate-100 text-xs font-mono tabular-nums">
+                                  <div>
+                                    <span className="block text-[11px] font-sans text-slate-500">Price</span>
+                                    <span className="font-bold text-[#09142B]">
+                                      {tier.price === 0 ? 'Free' : `$${tier.price.toFixed(2)}`}
+                                    </span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[11px] font-sans text-slate-500">Total Qty</span>
+                                    <span className="font-semibold text-[#09142B]">{tier.quantity.toLocaleString()}</span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[11px] font-sans text-slate-500">Sold</span>
+                                    <span className="font-semibold text-[#2563EB]">{tier.sold.toLocaleString()}</span>
+                                  </div>
+                                  <div>
+                                    <span className="block text-[11px] font-sans text-slate-500">Remaining</span>
+                                    <span className="font-semibold text-emerald-700">{remaining.toLocaleString()}</span>
+                                  </div>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -768,39 +1692,62 @@ export function OrganizerDashboard() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Rule Title</label>
-                <input
-                  required
-                  value={newRuleTitle}
-                  onChange={(e) => setNewRuleTitle(e.target.value)}
-                  placeholder="e.g. Gate ID Check & Dress Code"
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Rule Title <RequiredMark />
+                </label>
+                <div className="relative">
+                  <input
+                    required
+                    value={newRuleTitle}
+                    onChange={(e) => setNewRuleTitle(e.target.value)}
+                    placeholder="e.g. Gate ID Check & Dress Code"
+                    className={getValidatedInputClass(newRuleTitleVal)}
+                  />
+                  <FieldStatusIcon validation={newRuleTitleVal} />
+                </div>
+                <FieldErrorText validation={newRuleTitleVal} />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Rule Description</label>
-                <textarea
-                  required
-                  rows={3}
-                  value={newRuleDesc}
-                  onChange={(e) => setNewRuleDesc(e.target.value)}
-                  placeholder="Explain entry requirement, transfer restriction, refund terms, or safety rules..."
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Rule Description <RequiredMark />
+                </label>
+                <div className="relative">
+                  <textarea
+                    required
+                    rows={3}
+                    value={newRuleDesc}
+                    onChange={(e) => setNewRuleDesc(e.target.value)}
+                    placeholder="Explain entry requirement, transfer restriction, refund terms, or safety rules..."
+                    className={getValidatedInputClass(newRuleDescVal)}
+                  />
+                  <FieldStatusIcon validation={newRuleDescVal} multiline />
+                </div>
+                <FieldErrorText validation={newRuleDescVal} />
               </div>
 
               {newRuleCat === 'age_restriction' && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Minimum Age (0 = All Ages)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={99}
-                    value={newRuleMinAge}
-                    onChange={(e) => setNewRuleMinAge(Number(e.target.value))}
-                    className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-                  />
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Minimum Age (0 = All Ages) <RequiredMark />
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min={0}
+                      max={99}
+                      value={Number.isNaN(newRuleMinAge) ? '' : newRuleMinAge}
+                      onChange={(e) =>
+                        setNewRuleMinAge(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                      }
+                      className={getValidatedInputClass(
+                        newRuleMinAgeVal,
+                        'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={newRuleMinAgeVal} />
+                  </div>
+                  <FieldErrorText validation={newRuleMinAgeVal} />
                 </div>
               )}
 
@@ -830,8 +1777,8 @@ export function OrganizerDashboard() {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3 items-center">
-                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+              <div className="grid grid-cols-2 gap-3 items-start">
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer pt-5">
                   <input
                     type="checkbox"
                     checked={newRuleMandatory}
@@ -842,21 +1789,30 @@ export function OrganizerDashboard() {
                 </label>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-500 mb-0.5">Order</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={1000}
-                    value={newRuleSort}
-                    onChange={(e) => setNewRuleSort(Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
-                  />
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000}
+                      value={Number.isNaN(newRuleSort) ? '' : newRuleSort}
+                      onChange={(e) =>
+                        setNewRuleSort(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                      }
+                      className={getValidatedInputClass(
+                        newRuleSortVal,
+                        'w-full px-2.5 py-1.5 text-xs font-mono border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={newRuleSortVal} />
+                  </div>
+                  <FieldErrorText validation={newRuleSortVal} />
                 </div>
               </div>
 
               <button
                 type="submit"
-                disabled={!selectedRuleEvent}
-                className="w-full py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                disabled={!isCreateRuleValid}
+                className="w-full py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
               >
                 {t(language, 'addRule')}
               </button>
@@ -879,89 +1835,130 @@ export function OrganizerDashboard() {
                 <div className="space-y-3">
                   {eventRulesList.map((r) => (
                     <div key={r.id} className="p-4 border border-slate-200 rounded-lg space-y-2.5">
-                      {editingRuleId === r.id ? (
-                        <div className="space-y-3 text-xs">
-                          <div className="grid sm:grid-cols-2 gap-2">
-                            <select
-                              value={editRuleCat}
-                              onChange={(e) => setEditRuleCat(e.target.value as EventRuleCategory)}
-                              className="px-2.5 py-1.5 border border-slate-200 rounded-md"
-                            >
-                              {RULE_CATEGORIES.map((cat) => (
-                                <option key={cat} value={cat}>
-                                  {getRuleCategoryLabel(cat, language)}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              value={editRuleTitle}
-                              onChange={(e) => setEditRuleTitle(e.target.value)}
-                              className="px-2.5 py-1.5 border border-slate-200 rounded-md font-semibold"
-                            />
-                          </div>
-                          <textarea
-                            rows={2}
-                            value={editRuleDesc}
-                            onChange={(e) => setEditRuleDesc(e.target.value)}
-                            className="w-full px-2.5 py-1.5 border border-slate-200 rounded-md"
-                          />
-                          {editRuleCat === 'age_restriction' && (
-                            <input
-                              type="number"
-                              min={0}
-                              max={99}
-                              value={editRuleMinAge}
-                              onChange={(e) => setEditRuleMinAge(Number(e.target.value))}
-                              placeholder="Minimum age"
-                              className="px-2.5 py-1.5 font-mono border border-slate-200 rounded-md"
-                            />
-                          )}
-                          {editRuleCat === 'ticket_transfer' && (
-                            <label className="flex items-center gap-2 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={editRuleTransfer}
-                                onChange={(e) => setEditRuleTransfer(e.target.checked)}
-                              />
-                              <span>{t(language, 'transferAllowedYes')}</span>
-                            </label>
-                          )}
-                          {editRuleCat === 'prohibited_safety' && (
-                            <input
-                              value={editRuleProhibited}
-                              onChange={(e) => setEditRuleProhibited(e.target.value)}
-                              placeholder="Prohibited items comma-separated"
-                              className="w-full px-2.5 py-1.5 border border-slate-200 rounded-md"
-                            />
-                          )}
-                          <div className="flex items-center justify-between">
-                            <label className="flex items-center gap-2 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={editRuleMandatory}
-                                onChange={(e) => setEditRuleMandatory(e.target.checked)}
-                              />
-                              <span>{t(language, 'mandatoryRule')}</span>
-                            </label>
-                            <div className="flex gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setEditingRuleId(null)}
-                                className="px-3 py-1 border border-slate-200 rounded-md cursor-pointer"
+                      {editingRuleId === r.id ? (() => {
+                        const editRuleTitleVal = validateRequiredText(editRuleTitle, 'Rule title', 2, 140);
+                        const editRuleDescVal = validateRequiredText(editRuleDesc, 'Rule description', 5, 1500);
+                        const editRuleMinAgeVal = validateNumberRange(editRuleMinAge, 0, 99, 'Minimum age');
+                        const isEditRuleValid =
+                          editRuleTitleVal.valid &&
+                          editRuleDescVal.valid &&
+                          (editRuleCat !== 'age_restriction' || editRuleMinAgeVal.valid);
+                        return (
+                          <div className="space-y-3 text-xs">
+                            <div className="grid sm:grid-cols-2 gap-2">
+                              <select
+                                value={editRuleCat}
+                                onChange={(e) => setEditRuleCat(e.target.value as EventRuleCategory)}
+                                className="px-2.5 py-1.5 border border-emerald-500 rounded-md focus:outline-none"
                               >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleSaveRuleEdit(r.id)}
-                                className="px-3 py-1 bg-[#2563EB] text-white font-semibold rounded-md cursor-pointer"
-                              >
-                                Save
-                              </button>
+                                {RULE_CATEGORIES.map((cat) => (
+                                  <option key={cat} value={cat}>
+                                    {getRuleCategoryLabel(cat, language)}
+                                  </option>
+                                ))}
+                              </select>
+                              <div>
+                                <div className="relative">
+                                  <input
+                                    value={editRuleTitle}
+                                    onChange={(e) => setEditRuleTitle(e.target.value)}
+                                    className={getValidatedInputClass(
+                                      editRuleTitleVal,
+                                      'w-full px-2.5 py-1.5 border rounded-md font-semibold focus:outline-none transition-colors'
+                                    )}
+                                  />
+                                  <FieldStatusIcon validation={editRuleTitleVal} />
+                                </div>
+                                <FieldErrorText validation={editRuleTitleVal} />
+                              </div>
+                            </div>
+                            <div>
+                              <div className="relative">
+                                <textarea
+                                  rows={2}
+                                  value={editRuleDesc}
+                                  onChange={(e) => setEditRuleDesc(e.target.value)}
+                                  className={getValidatedInputClass(
+                                    editRuleDescVal,
+                                    'w-full px-2.5 py-1.5 border rounded-md focus:outline-none transition-colors'
+                                  )}
+                                />
+                                <FieldStatusIcon validation={editRuleDescVal} multiline />
+                              </div>
+                              <FieldErrorText validation={editRuleDescVal} />
+                            </div>
+                            {editRuleCat === 'age_restriction' && (
+                              <div>
+                                <div className="relative">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={99}
+                                    value={Number.isNaN(editRuleMinAge) ? '' : editRuleMinAge}
+                                    onChange={(e) =>
+                                      setEditRuleMinAge(
+                                        e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value))
+                                      )
+                                    }
+                                    placeholder="Minimum age"
+                                    className={getValidatedInputClass(
+                                      editRuleMinAgeVal,
+                                      'w-full px-2.5 py-1.5 font-mono border rounded-md focus:outline-none transition-colors'
+                                    )}
+                                  />
+                                  <FieldStatusIcon validation={editRuleMinAgeVal} />
+                                </div>
+                                <FieldErrorText validation={editRuleMinAgeVal} />
+                              </div>
+                            )}
+                            {editRuleCat === 'ticket_transfer' && (
+                              <label className="flex items-center gap-2 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={editRuleTransfer}
+                                  onChange={(e) => setEditRuleTransfer(e.target.checked)}
+                                />
+                                <span>{t(language, 'transferAllowedYes')}</span>
+                              </label>
+                            )}
+                            {editRuleCat === 'prohibited_safety' && (
+                              <input
+                                value={editRuleProhibited}
+                                onChange={(e) => setEditRuleProhibited(e.target.value)}
+                                placeholder="Prohibited items comma-separated"
+                                className="w-full px-2.5 py-1.5 border border-slate-200 rounded-md"
+                              />
+                            )}
+                            <div className="flex items-center justify-between">
+                              <label className="flex items-center gap-2 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={editRuleMandatory}
+                                  onChange={(e) => setEditRuleMandatory(e.target.checked)}
+                                />
+                                <span>{t(language, 'mandatoryRule')}</span>
+                              </label>
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingRuleId(null)}
+                                  className="px-3 py-1 border border-slate-200 rounded-md cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!isEditRuleValid}
+                                  onClick={() => handleSaveRuleEdit(r.id)}
+                                  className="px-3 py-1 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white font-semibold rounded-md cursor-pointer"
+                                >
+                                  Save
+                                </button>
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      ) : (
+                        );
+                      })() : (
                         <>
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2 text-xs">
@@ -1082,9 +2079,14 @@ export function OrganizerDashboard() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await updatePlayerRegistrationStatus(pl.id, 'checked_in', 'Main Stage — Match A1');
-                              setStatusMsg(`Checked in ${pl.gamerOrPlayerTag}.`);
-                              await loadAll();
+                              setErrorMsg('');
+                              try {
+                                await updatePlayerRegistrationStatus(pl.id, 'checked_in', 'Main Stage — Match A1');
+                                setStatusMsg(`Checked in ${pl.gamerOrPlayerTag}.`);
+                                await loadAll();
+                              } catch (err) {
+                                setErrorMsg(extractReadableError(err));
+                              }
                             }}
                             className="px-2.5 py-1 bg-emerald-700 text-white rounded font-semibold cursor-pointer"
                           >
@@ -1107,30 +2109,40 @@ export function OrganizerDashboard() {
 
           <div className="grid sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Event Name</label>
-              <input
-                required
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="International Premier Cup 2027"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Event Name <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="International Premier Cup 2027"
+                  className={getValidatedInputClass(createTitleVal)}
+                />
+                <FieldStatusIcon validation={createTitleVal} />
+              </div>
+              <FieldErrorText validation={createTitleVal} />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Short Tagline / Summary</label>
-              <input
-                value={shortDescription}
-                onChange={(e) => setShortDescription(e.target.value)}
-                placeholder="One-line highlight shown on marketplace cards and search results"
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-              />
+              <div className="relative">
+                <input
+                  value={shortDescription}
+                  onChange={(e) => setShortDescription(e.target.value)}
+                  placeholder="One-line highlight shown on marketplace cards and search results"
+                  className={getValidatedInputClass(createShortDescVal)}
+                />
+                <FieldStatusIcon validation={createShortDescVal} />
+              </div>
+              <FieldErrorText validation={createShortDescVal} />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Primary Poster Visual</label>
               <select
                 value={posterUrl}
                 onChange={(e) => setPosterUrl(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                className="w-full px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
               >
                 {EVENT_GALLERY_PRESETS.map((preset) => (
                   <option key={preset.url} value={preset.url}>
@@ -1150,7 +2162,7 @@ export function OrganizerDashboard() {
                     const first = EVENT_CATEGORIES.find((c) => c.group === grp);
                     if (first) setCategory(first.name);
                   }}
-                  className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  className="px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
                 >
                   <option value="SPORTS">Sports</option>
                   <option value="GAMING">Gaming & Esports</option>
@@ -1159,7 +2171,7 @@ export function OrganizerDashboard() {
                 <select
                   value={category}
                   onChange={(e) => setCategory(e.target.value)}
-                  className="px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  className="px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
                 >
                   {EVENT_CATEGORIES.filter((c) => c.group === categoryGroup).map((c) => (
                     <option key={c.id} value={c.name}>{c.name}</option>
@@ -1169,34 +2181,110 @@ export function OrganizerDashboard() {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Country</label>
-              <select value={country} onChange={(e) => setCountry(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg">
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Country <RequiredMark />
+              </label>
+              <select value={country} onChange={(e) => setCountry(e.target.value)} className="w-full px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none">
                 {countries.map((c) => (
                   <option key={c.id} value={c.id}>{c.name}</option>
                 ))}
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">City & Venue</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                City & Venue <RequiredMark />
+              </label>
               <div className="grid grid-cols-2 gap-2">
-                <input required value={city} onChange={(e) => setCity(e.target.value)} placeholder="City" className="px-3 py-2 text-sm border border-slate-200 rounded-lg" />
-                <input required value={venue} onChange={(e) => setVenue(e.target.value)} placeholder="Stadium / Hall" className="px-3 py-2 text-sm border border-slate-200 rounded-lg" />
+                <div>
+                  <div className="relative">
+                    <input
+                      required
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      placeholder="City"
+                      className={getValidatedInputClass(createCityVal)}
+                    />
+                    <FieldStatusIcon validation={createCityVal} />
+                  </div>
+                  <FieldErrorText validation={createCityVal} />
+                </div>
+                <div>
+                  <div className="relative">
+                    <input
+                      required
+                      value={venue}
+                      onChange={(e) => setVenue(e.target.value)}
+                      placeholder="Stadium / Hall"
+                      className={getValidatedInputClass(createVenueVal)}
+                    />
+                    <FieldStatusIcon validation={createVenueVal} />
+                  </div>
+                  <FieldErrorText validation={createVenueVal} />
+                </div>
               </div>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Date, Start Time & Doors Open</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Date, Start Time & Doors Open <RequiredMark />
+              </label>
               <div className="grid grid-cols-3 gap-2">
-                <input type="date" value={eventDate} onChange={(e) => setEventDate(e.target.value)} className="px-2 py-2 text-xs border border-slate-200 rounded-lg" />
-                <input type="time" value={eventTime} onChange={(e) => setEventTime(e.target.value)} className="px-2 py-2 text-xs border border-slate-200 rounded-lg" />
+                <div>
+                  <input
+                    type="date"
+                    value={eventDate}
+                    onChange={(e) => setEventDate(e.target.value)}
+                    className={getValidatedInputClass(
+                      createEventDateVal,
+                      'w-full px-2 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldErrorText validation={createEventDateVal} />
+                </div>
+                <div>
+                  <input
+                    type="time"
+                    value={eventTime}
+                    onChange={(e) => setEventTime(e.target.value)}
+                    className={getValidatedInputClass(
+                      createEventTimeVal,
+                      'w-full px-2 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldErrorText validation={createEventTimeVal} />
+                </div>
                 <input type="time" value={doorsOpenTime} onChange={(e) => setDoorsOpenTime(e.target.value)} title="Doors open" className="px-2 py-2 text-xs border border-slate-200 rounded-lg" />
               </div>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Sale Window & Refund Policy</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Sale Window & Refund Policy <RequiredMark />
+              </label>
               <div className="grid grid-cols-3 gap-2">
-                <input type="date" value={saleStartDate} onChange={(e) => setSaleStartDate(e.target.value)} className="px-2 py-2 text-xs border border-slate-200 rounded-lg" />
-                <input type="date" value={saleEndDate} onChange={(e) => setSaleEndDate(e.target.value)} className="px-2 py-2 text-xs border border-slate-200 rounded-lg" />
-                <select value={refundPolicy} onChange={(e) => setRefundPolicy(e.target.value as EventItem['refundPolicy'])} className="px-2 py-2 text-xs border border-slate-200 rounded-lg">
+                <div>
+                  <input
+                    type="date"
+                    value={saleStartDate}
+                    onChange={(e) => setSaleStartDate(e.target.value)}
+                    className={getValidatedInputClass(
+                      createSaleStartVal,
+                      'w-full px-2 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldErrorText validation={createSaleStartVal} />
+                </div>
+                <div>
+                  <input
+                    type="date"
+                    value={saleEndDate}
+                    onChange={(e) => setSaleEndDate(e.target.value)}
+                    className={getValidatedInputClass(
+                      createSaleEndVal,
+                      'w-full px-2 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldErrorText validation={createSaleEndVal} />
+                </div>
+                <select value={refundPolicy} onChange={(e) => setRefundPolicy(e.target.value as EventItem['refundPolicy'])} className="px-2 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none">
                   <option value="flexible">Flexible</option>
                   <option value="moderate">Moderate</option>
                   <option value="strict">Strict</option>
@@ -1259,7 +2347,7 @@ export function OrganizerDashboard() {
                 <select
                   value={minimumAge}
                   onChange={(e) => setMinimumAge(Number(e.target.value))}
-                  className="px-2.5 py-2 text-xs border border-slate-200 rounded-lg"
+                  className="px-2.5 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none"
                 >
                   <option value={0}>All Ages (0+)</option>
                   <option value={12}>12+</option>
@@ -1277,41 +2365,78 @@ export function OrganizerDashboard() {
               </div>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Organizer Contact Info</label>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Organizer Contact Info (Email <RequiredMark />, Phone, Website)
+              </label>
               <div className="grid grid-cols-3 gap-2">
-                <input
-                  type="email"
-                  value={contactEmail}
-                  onChange={(e) => setContactEmail(e.target.value)}
-                  placeholder="Support email"
-                  className="px-2.5 py-2 text-xs border border-slate-200 rounded-lg"
-                />
-                <input
-                  value={contactPhone}
-                  onChange={(e) => setContactPhone(e.target.value)}
-                  placeholder="+1 555 0100"
-                  className="px-2.5 py-2 text-xs border border-slate-200 rounded-lg"
-                />
-                <input
-                  value={contactWebsite}
-                  onChange={(e) => setContactWebsite(e.target.value)}
-                  placeholder="https://..."
-                  className="px-2.5 py-2 text-xs border border-slate-200 rounded-lg"
-                />
+                <div>
+                  <div className="relative">
+                    <input
+                      type="email"
+                      required
+                      value={contactEmail}
+                      onChange={(e) => setContactEmail(e.target.value)}
+                      placeholder="Support email *"
+                      className={getValidatedInputClass(
+                        createEmailVal,
+                        'w-full px-2.5 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={createEmailVal} />
+                  </div>
+                  <FieldErrorText validation={createEmailVal} />
+                </div>
+                <div>
+                  <div className="relative">
+                    <input
+                      type="tel"
+                      value={contactPhone}
+                      onChange={(e) => setContactPhone(e.target.value)}
+                      placeholder="+1 555 0100"
+                      className={getValidatedInputClass(
+                        createPhoneVal,
+                        'w-full px-2.5 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={createPhoneVal} />
+                  </div>
+                  <FieldErrorText validation={createPhoneVal} />
+                </div>
+                <div>
+                  <div className="relative">
+                    <input
+                      value={contactWebsite}
+                      onChange={(e) => setContactWebsite(e.target.value)}
+                      placeholder="https://..."
+                      className={getValidatedInputClass(
+                        createWebsiteVal,
+                        'w-full px-2.5 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={createWebsiteVal} />
+                  </div>
+                  <FieldErrorText validation={createWebsiteVal} />
+                </div>
               </div>
             </div>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-600 mb-1">Full Event Information & Description</label>
-            <textarea
-              required
-              rows={4}
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Describe full schedule, seating sections, tournament format, attractions, and venue directions..."
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-            />
+            <label className="block text-xs font-medium text-slate-600 mb-1">
+              Full Event Information & Description <RequiredMark />
+            </label>
+            <div className="relative">
+              <textarea
+                required
+                rows={4}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Describe full schedule, seating sections, tournament format, attractions, and venue directions..."
+                className={getValidatedInputClass(createDescVal)}
+              />
+              <FieldStatusIcon validation={createDescVal} multiline />
+            </div>
+            <FieldErrorText validation={createDescVal} />
           </div>
 
           {/* Initial Policy Options attached automatically */}
@@ -1339,8 +2464,16 @@ export function OrganizerDashboard() {
           </div>
 
           <div className="space-y-3 pt-2 border-t border-slate-100">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#09142B]">Ticket Tiers</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[#09142B]">
+                  Ticket Tiers & Initial Inventory <RequiredMark />
+                </h3>
+                <p className="text-xs text-slate-500 font-mono tabular-nums">
+                  Total capacity: {tiers.reduce((s, tItem) => s + (Number.isFinite(tItem.quantity) ? tItem.quantity : 0), 0).toLocaleString()} tickets · Starting from $
+                  {tiers.length > 0 ? Math.min(...tiers.map((tItem) => (Number.isFinite(tItem.price) ? tItem.price : 0))).toFixed(2) : '0.00'}
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setTiers([...tiers, { name: 'VIP', price: 90, quantity: 100, perks: 'VIP Hospitality' }])}
@@ -1349,63 +2482,121 @@ export function OrganizerDashboard() {
                 + Add Tier
               </button>
             </div>
-            {tiers.map((tier, idx) => (
-              <div key={idx} className="grid grid-cols-1 sm:grid-cols-4 gap-2 bg-slate-50 p-3 rounded-lg border border-slate-200">
-                <select
-                  value={tier.name}
-                  onChange={(e) => {
-                    const next = [...tiers];
-                    next[idx].name = e.target.value as TicketTierName;
-                    setTiers(next);
-                  }}
-                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-                >
-                  {TIER_NAMES.map((tn) => (
-                    <option key={tn} value={tn}>{tn}</option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  min={0}
-                  value={tier.price}
-                  onChange={(e) => {
-                    const next = [...tiers];
-                    next[idx].price = Number(e.target.value);
-                    setTiers(next);
-                  }}
-                  placeholder="Price USD"
-                  className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                />
-                <input
-                  type="number"
-                  min={1}
-                  value={tier.quantity}
-                  onChange={(e) => {
-                    const next = [...tiers];
-                    next[idx].quantity = Number(e.target.value);
-                    setTiers(next);
-                  }}
-                  placeholder="Quantity"
-                  className="px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white"
-                />
-                <input
-                  type="text"
-                  value={tier.perks}
-                  onChange={(e) => {
-                    const next = [...tiers];
-                    next[idx].perks = e.target.value;
-                    setTiers(next);
-                  }}
-                  placeholder="Tier perks"
-                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-md bg-white"
-                />
-              </div>
-            ))}
+            {tiers.map((tier, idx) => {
+              const tv = createTierValidators[idx];
+              return (
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 bg-slate-50 p-3 rounded-lg border border-slate-200 items-start">
+                  <select
+                    value={tier.name}
+                    onChange={(e) => {
+                      const next = [...tiers];
+                      next[idx].name = e.target.value as TicketTierName;
+                      setTiers(next);
+                    }}
+                    className="sm:col-span-3 px-2.5 py-1.5 text-xs border border-emerald-500 rounded-md bg-white focus:outline-none"
+                  >
+                    {TIER_NAMES.map((tn) => (
+                      <option key={tn} value={tn}>{tn}</option>
+                    ))}
+                  </select>
+                  <div className="sm:col-span-2">
+                    <div className="relative">
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={Number.isNaN(tier.price) ? '' : tier.price}
+                        onChange={(e) => {
+                          const next = [...tiers];
+                          next[idx].price = e.target.value === '' ? Number.NaN : Number(e.target.value);
+                          setTiers(next);
+                        }}
+                        placeholder="Price USD *"
+                        className={getValidatedInputClass(
+                          tv.price,
+                          'w-full px-2.5 py-1.5 text-xs font-mono border rounded-md bg-white focus:outline-none transition-colors'
+                        )}
+                      />
+                      <FieldStatusIcon validation={tv.price} />
+                    </div>
+                    <FieldErrorText validation={tv.price} />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <div className="relative">
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={Number.isNaN(tier.quantity) ? '' : tier.quantity}
+                        onChange={(e) => {
+                          const next = [...tiers];
+                          next[idx].quantity = e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value));
+                          setTiers(next);
+                        }}
+                        placeholder="Quantity *"
+                        className={getValidatedInputClass(
+                          tv.quantity,
+                          'w-full px-2.5 py-1.5 text-xs font-mono border rounded-md bg-white focus:outline-none transition-colors'
+                        )}
+                      />
+                      <FieldStatusIcon validation={tv.quantity} />
+                    </div>
+                    <FieldErrorText validation={tv.quantity} />
+                  </div>
+                  <div className="sm:col-span-4">
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={tier.perks}
+                        onChange={(e) => {
+                          const next = [...tiers];
+                          next[idx].perks = e.target.value;
+                          setTiers(next);
+                        }}
+                        placeholder="Tier perks"
+                        className={getValidatedInputClass(
+                          tv.perks,
+                          'w-full px-2.5 py-1.5 text-xs border rounded-md bg-white focus:outline-none transition-colors'
+                        )}
+                      />
+                      <FieldStatusIcon validation={tv.perks} />
+                    </div>
+                    <FieldErrorText validation={tv.perks} />
+                  </div>
+                  <div className="sm:col-span-1 flex justify-end">
+                    {tiers.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setTiers(tiers.filter((_, tIdx) => tIdx !== idx))}
+                        aria-label={`Remove ${tier.name} tier`}
+                        className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
-          <button type="submit" className="px-6 py-2.5 bg-[#2563EB] text-white text-sm font-semibold rounded-lg hover:bg-blue-700 cursor-pointer">
-            Publish Event & Inventory
-          </button>
+          <div className="flex flex-wrap items-center gap-3 pt-2">
+            <button
+              type="submit"
+              disabled={publishingEvent || !isCreateEventValid}
+              className="px-6 py-2.5 bg-[#2563EB] text-white text-sm font-semibold rounded-lg hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+            >
+              {publishingEvent ? 'Publishing Event...' : 'Publish Event & Inventory'}
+            </button>
+            <button
+              type="button"
+              disabled={publishingEvent || !isCreateEventValid}
+              onClick={() => submitNewEvent('draft')}
+              className="px-5 py-2.5 border border-slate-300 bg-white text-[#09142B] text-sm font-semibold rounded-lg hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Save as Draft
+            </button>
+          </div>
         </form>
       )}
 
@@ -1416,43 +2607,80 @@ export function OrganizerDashboard() {
               <Users className="w-4 h-4 text-[#2563EB]" />
               Invite Ticket Seller
             </div>
-            <input
-              value={sellerName}
-              onChange={(e) => setSellerName(e.target.value)}
-              placeholder="Seller Full Name / Agency"
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-            />
-            <input
-              value={sellerUserId}
-              onChange={(e) => setSellerUserId(e.target.value)}
-              placeholder="Seller User UID (leave blank for self)"
-              className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-            />
             <div>
-              <label className="block text-xs text-slate-600 mb-1">Commission %</label>
-              <input
-                type="number"
-                min={0}
-                max={30}
-                value={sellerCommission}
-                onChange={(e) => setSellerCommission(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-              />
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Seller Full Name / Agency <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  required
+                  value={sellerName}
+                  onChange={(e) => setSellerName(e.target.value)}
+                  placeholder="Seller Full Name / Agency"
+                  className={getValidatedInputClass(sellerNameVal)}
+                />
+                <FieldStatusIcon validation={sellerNameVal} />
+              </div>
+              <FieldErrorText validation={sellerNameVal} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Seller User UID (Optional)</label>
+              <div className="relative">
+                <input
+                  value={sellerUserId}
+                  onChange={(e) => setSellerUserId(e.target.value)}
+                  placeholder="Seller User UID (leave blank for self)"
+                  className={getValidatedInputClass(
+                    sellerUidVal,
+                    'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                  )}
+                />
+                <FieldStatusIcon validation={sellerUidVal} />
+              </div>
+              <FieldErrorText validation={sellerUidVal} />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-600 mb-1">
+                Commission % <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  value={Number.isNaN(sellerCommission) ? '' : sellerCommission}
+                  onChange={(e) =>
+                    setSellerCommission(e.target.value === '' ? Number.NaN : Number(e.target.value))
+                  }
+                  className={getValidatedInputClass(
+                    sellerCommVal,
+                    'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                  )}
+                />
+                <FieldStatusIcon validation={sellerCommVal} />
+              </div>
+              <FieldErrorText validation={sellerCommVal} />
             </div>
             <button
               type="button"
+              disabled={!isSellerInviteValid}
               onClick={async () => {
-                if (!sellerName.trim()) return;
-                const s = await inviteSellerAccount({
-                  userId: sellerUserId || firebaseUser.uid,
-                  displayName: sellerName,
-                  commissionPct: sellerCommission,
-                });
-                setStatusMsg(`Seller ${s.displayName} activated with code ${s.sellerCode}.`);
-                setSellerName('');
-                await loadAll();
+                setErrorMsg('');
+                if (!isSellerInviteValid) return;
+                try {
+                  const s = await inviteSellerAccount({
+                    userId: sellerUserId || firebaseUser.uid,
+                    displayName: sellerName,
+                    commissionPct: sellerCommission,
+                  });
+                  setStatusMsg(`Seller ${s.displayName} activated with code ${s.sellerCode}.`);
+                  setSellerName('');
+                  await loadAll();
+                } catch (err) {
+                  setErrorMsg(extractReadableError(err));
+                }
               }}
-              className="w-full py-2.5 bg-[#09142B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+              className="w-full py-2.5 bg-[#09142B] hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
               Generate Seller ID & Invite
             </button>
@@ -1488,55 +2716,114 @@ export function OrganizerDashboard() {
               <Tag className="w-4 h-4 text-[#2563EB]" />
               Create Discount Coupon
             </div>
-            <select
-              value={couponEventId}
-              onChange={(e) => setCouponEventId(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-            >
-              {events.map((evt) => (
-                <option key={evt.id} value={evt.id}>{evt.title}</option>
-              ))}
-            </select>
-            <input
-              value={couponCode}
-              onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
-              placeholder="PROMO25"
-              className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-            />
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Event <RequiredMark />
+              </label>
+              <select
+                value={couponEventId}
+                onChange={(e) => setCouponEventId(e.target.value)}
+                className={`w-full px-3 py-2 text-sm border rounded-lg focus:outline-none ${
+                  couponEventVal.valid ? 'border-emerald-500' : 'border-red-500'
+                }`}
+              >
+                {events.length === 0 ? (
+                  <option value="">Create an event first</option>
+                ) : (
+                  events.map((evt) => (
+                    <option key={evt.id} value={evt.id}>{evt.title}</option>
+                  ))
+                )}
+              </select>
+              <FieldErrorText validation={couponEventVal} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Coupon Code <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  required
+                  value={couponCode}
+                  onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+                  placeholder="PROMO25"
+                  className={getValidatedInputClass(
+                    couponCodeVal,
+                    'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                  )}
+                />
+                <FieldStatusIcon validation={couponCodeVal} />
+              </div>
+              <FieldErrorText validation={couponCodeVal} />
+            </div>
             <div className="grid grid-cols-2 gap-2">
-              <input
-                type="number"
-                min={1}
-                max={100}
-                value={couponDiscount}
-                onChange={(e) => setCouponDiscount(Number(e.target.value))}
-                placeholder="Discount %"
-                className="px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-              />
-              <input
-                type="number"
-                min={1}
-                value={couponMaxUses}
-                onChange={(e) => setCouponMaxUses(Number(e.target.value))}
-                placeholder="Max Uses"
-                className="px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-              />
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Discount % <RequiredMark />
+                </label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={Number.isNaN(couponDiscount) ? '' : couponDiscount}
+                    onChange={(e) =>
+                      setCouponDiscount(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                    }
+                    placeholder="Discount %"
+                    className={getValidatedInputClass(
+                      couponDiscVal,
+                      'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldStatusIcon validation={couponDiscVal} />
+                </div>
+                <FieldErrorText validation={couponDiscVal} />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Max Uses <RequiredMark />
+                </label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min={1}
+                    value={Number.isNaN(couponMaxUses) ? '' : couponMaxUses}
+                    onChange={(e) =>
+                      setCouponMaxUses(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                    }
+                    placeholder="Max Uses"
+                    className={getValidatedInputClass(
+                      couponMaxUsesVal,
+                      'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldStatusIcon validation={couponMaxUsesVal} />
+                </div>
+                <FieldErrorText validation={couponMaxUsesVal} />
+              </div>
             </div>
             <button
               type="button"
+              disabled={!isCouponValid}
               onClick={async () => {
-                if (!couponEventId || !couponCode.trim()) return;
-                await createEventCoupon({
-                  eventId: couponEventId,
-                  code: couponCode,
-                  discountPct: couponDiscount,
-                  maxUses: couponMaxUses,
-                });
-                setCouponCode('');
-                setStatusMsg('Discount coupon created.');
-                await loadAll();
+                setErrorMsg('');
+                if (!isCouponValid) return;
+                try {
+                  await createEventCoupon({
+                    eventId: couponEventId,
+                    code: couponCode,
+                    discountPct: couponDiscount,
+                    maxUses: couponMaxUses,
+                  });
+                  setCouponCode('');
+                  setStatusMsg('Discount coupon created.');
+                  await loadAll();
+                } catch (err) {
+                  setErrorMsg(extractReadableError(err));
+                }
               }}
-              className="w-full py-2.5 bg-[#2563EB] text-white text-xs font-semibold rounded-lg cursor-pointer"
+              className="w-full py-2.5 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
               Create Coupon
             </button>
@@ -1558,8 +2845,13 @@ export function OrganizerDashboard() {
                     <button
                       type="button"
                       onClick={async () => {
-                        await toggleCouponActive(c.id, !c.active);
-                        await loadAll();
+                        setErrorMsg('');
+                        try {
+                          await toggleCouponActive(c.id, !c.active);
+                          await loadAll();
+                        } catch (err) {
+                          setErrorMsg(extractReadableError(err));
+                        }
                       }}
                       className={`px-3 py-1 text-xs font-semibold rounded border cursor-pointer ${
                         c.active ? 'border-emerald-300 text-emerald-700 bg-emerald-50' : 'border-slate-200 text-slate-500'
@@ -1651,32 +2943,60 @@ export function OrganizerDashboard() {
               )}
             </div>
 
-            <input
-              type="number"
-              min={1}
-              value={payoutAmount}
-              onChange={(e) => setPayoutAmount(Number(e.target.value))}
-              className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-            />
-            <select
-              value={payoutMethod}
-              onChange={(e) => setPayoutMethod(e.target.value as PayoutRecord['method'])}
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-            >
-              <option value="bank_transfer">International Bank Wire</option>
-              <option value="stripe_connect">Stripe Connect Payout</option>
-              <option value="paypal_payout">PayPal Payout</option>
-            </select>
-            <input
-              value={payoutDest}
-              onChange={(e) => setPayoutDest(e.target.value)}
-              placeholder="Masked destination (e.g. IBAN-****4821)"
-              className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-            />
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Payout Amount (USD) <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  type="number"
+                  min={1}
+                  step="0.01"
+                  value={Number.isNaN(payoutAmount) ? '' : payoutAmount}
+                  onChange={(e) =>
+                    setPayoutAmount(e.target.value === '' ? Number.NaN : Number(e.target.value))
+                  }
+                  className={getValidatedInputClass(
+                    payoutAmountVal,
+                    'w-full px-3 py-2 text-sm font-mono border rounded-lg focus:outline-none transition-colors'
+                  )}
+                />
+                <FieldStatusIcon validation={payoutAmountVal} />
+              </div>
+              <FieldErrorText validation={payoutAmountVal} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Payout Method</label>
+              <select
+                value={payoutMethod}
+                onChange={(e) => setPayoutMethod(e.target.value as PayoutRecord['method'])}
+                className="w-full px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
+              >
+                <option value="bank_transfer">International Bank Wire</option>
+                <option value="stripe_connect">Stripe Connect Payout</option>
+                <option value="paypal_payout">PayPal Payout</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Masked Account Destination <RequiredMark />
+              </label>
+              <div className="relative">
+                <input
+                  value={payoutDest}
+                  onChange={(e) => setPayoutDest(e.target.value)}
+                  placeholder="Masked destination (e.g. IBAN-****4821)"
+                  className={getValidatedInputClass(payoutDestVal)}
+                />
+                <FieldStatusIcon validation={payoutDestVal} />
+              </div>
+              <FieldErrorText validation={payoutDestVal} />
+            </div>
             <button
               type="button"
+              disabled={!isPayoutValid}
               onClick={handlePayoutSubmit}
-              className="w-full py-2.5 bg-[#09142B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+              className="w-full py-2.5 bg-[#09142B] hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
               Request Payout ({commissionConfig.withdrawalFeePct}% fee)
             </button>
@@ -1722,12 +3042,31 @@ export function OrganizerDashboard() {
             <div className="space-y-3 text-xs">
               <div className="grid sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-slate-600 mb-1">Event Title</label>
-                  <input required value={editTitle} onChange={(e) => setEditTitle(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg" />
+                  <label className="block font-medium text-slate-600 mb-1">
+                    Event Title <RequiredMark />
+                  </label>
+                  <div className="relative">
+                    <input
+                      required
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      className={getValidatedInputClass(editTitleVal)}
+                    />
+                    <FieldStatusIcon validation={editTitleVal} />
+                  </div>
+                  <FieldErrorText validation={editTitleVal} />
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Short Description</label>
-                  <input value={editShortDesc} onChange={(e) => setEditShortDesc(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg" />
+                  <div className="relative">
+                    <input
+                      value={editShortDesc}
+                      onChange={(e) => setEditShortDesc(e.target.value)}
+                      className={getValidatedInputClass(editShortDescVal)}
+                    />
+                    <FieldStatusIcon validation={editShortDescVal} />
+                  </div>
+                  <FieldErrorText validation={editShortDescVal} />
                 </div>
               </div>
 
@@ -1742,7 +3081,7 @@ export function OrganizerDashboard() {
                       const first = EVENT_CATEGORIES.find((c) => c.group === grp);
                       if (first) setEditCategory(first.name);
                     }}
-                    className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg"
+                    className="w-full px-2.5 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none"
                   >
                     <option value="SPORTS">Sports</option>
                     <option value="GAMING">Gaming</option>
@@ -1751,7 +3090,7 @@ export function OrganizerDashboard() {
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Category</label>
-                  <select value={editCategory} onChange={(e) => setEditCategory(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg">
+                  <select value={editCategory} onChange={(e) => setEditCategory(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none">
                     {EVENT_CATEGORIES.filter((c) => c.group === editCategoryGroup).map((c) => (
                       <option key={c.id} value={c.name}>{c.name}</option>
                     ))}
@@ -1759,7 +3098,7 @@ export function OrganizerDashboard() {
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Poster Visual</label>
-                  <select value={editPosterUrl} onChange={(e) => setEditPosterUrl(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg">
+                  <select value={editPosterUrl} onChange={(e) => setEditPosterUrl(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none">
                     {EVENT_GALLERY_PRESETS.map((p) => (
                       <option key={p.url} value={p.url}>{p.label}</option>
                     ))}
@@ -1791,23 +3130,67 @@ export function OrganizerDashboard() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-slate-600 mb-1">City</label>
-                  <input required value={editCity} onChange={(e) => setEditCity(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg" />
+                  <label className="block font-medium text-slate-600 mb-1">
+                    City <RequiredMark />
+                  </label>
+                  <div className="relative">
+                    <input
+                      required
+                      value={editCity}
+                      onChange={(e) => setEditCity(e.target.value)}
+                      className={getValidatedInputClass(editCityVal)}
+                    />
+                    <FieldStatusIcon validation={editCityVal} />
+                  </div>
+                  <FieldErrorText validation={editCityVal} />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-600 mb-1">Venue</label>
-                  <input required value={editVenue} onChange={(e) => setEditVenue(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg" />
+                  <label className="block font-medium text-slate-600 mb-1">
+                    Venue <RequiredMark />
+                  </label>
+                  <div className="relative">
+                    <input
+                      required
+                      value={editVenue}
+                      onChange={(e) => setEditVenue(e.target.value)}
+                      className={getValidatedInputClass(editVenueVal)}
+                    />
+                    <FieldStatusIcon validation={editVenueVal} />
+                  </div>
+                  <FieldErrorText validation={editVenueVal} />
                 </div>
               </div>
 
               <div className="grid grid-cols-4 gap-2">
                 <div>
-                  <label className="block font-medium text-slate-600 mb-1">Date</label>
-                  <input type="date" value={editDate} onChange={(e) => setEditDate(e.target.value)} className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg" />
+                  <label className="block font-medium text-slate-600 mb-1">
+                    Date <RequiredMark />
+                  </label>
+                  <input
+                    type="date"
+                    value={editDate}
+                    onChange={(e) => setEditDate(e.target.value)}
+                    className={getValidatedInputClass(
+                      editDateVal,
+                      'w-full px-2 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldErrorText validation={editDateVal} />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-600 mb-1">Time</label>
-                  <input type="time" value={editTime} onChange={(e) => setEditTime(e.target.value)} className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg" />
+                  <label className="block font-medium text-slate-600 mb-1">
+                    Time <RequiredMark />
+                  </label>
+                  <input
+                    type="time"
+                    value={editTime}
+                    onChange={(e) => setEditTime(e.target.value)}
+                    className={getValidatedInputClass(
+                      editTimeVal,
+                      'w-full px-2 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                    )}
+                  />
+                  <FieldErrorText validation={editTimeVal} />
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Doors Open</label>
@@ -1815,7 +3198,7 @@ export function OrganizerDashboard() {
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Refund Policy</label>
-                  <select value={editPolicy} onChange={(e) => setEditPolicy(e.target.value as EventItem['refundPolicy'])} className="w-full px-2 py-2 text-xs border border-slate-200 rounded-lg">
+                  <select value={editPolicy} onChange={(e) => setEditPolicy(e.target.value as EventItem['refundPolicy'])} className="w-full px-2 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none">
                     <option value="flexible">Flexible</option>
                     <option value="moderate">Moderate</option>
                     <option value="strict">Strict</option>
@@ -1838,7 +3221,23 @@ export function OrganizerDashboard() {
               <div className="grid sm:grid-cols-3 gap-2">
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Min Age (0=All)</label>
-                  <input type="number" min={0} max={99} value={editMinAge} onChange={(e) => setEditMinAge(Number(e.target.value))} className="w-full px-2.5 py-2 text-xs font-mono border border-slate-200 rounded-lg" />
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min={0}
+                      max={99}
+                      value={Number.isNaN(editMinAge) ? '' : editMinAge}
+                      onChange={(e) =>
+                        setEditMinAge(e.target.value === '' ? Number.NaN : Math.floor(Number(e.target.value)))
+                      }
+                      className={getValidatedInputClass(
+                        editMinAgeVal,
+                        'w-full px-2.5 py-2 text-xs font-mono border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={editMinAgeVal} />
+                  </div>
+                  <FieldErrorText validation={editMinAgeVal} />
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block font-medium text-slate-600 mb-1">Age Restriction Note</label>
@@ -1849,28 +3248,79 @@ export function OrganizerDashboard() {
               <div className="grid sm:grid-cols-3 gap-2">
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Contact Email</label>
-                  <input value={editContactEmail} onChange={(e) => setEditContactEmail(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg" />
+                  <div className="relative">
+                    <input
+                      type="email"
+                      value={editContactEmail}
+                      onChange={(e) => setEditContactEmail(e.target.value)}
+                      className={getValidatedInputClass(
+                        editEmailVal,
+                        'w-full px-2.5 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={editEmailVal} />
+                  </div>
+                  <FieldErrorText validation={editEmailVal} />
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Contact Phone</label>
-                  <input value={editContactPhone} onChange={(e) => setEditContactPhone(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg" />
+                  <div className="relative">
+                    <input
+                      type="tel"
+                      value={editContactPhone}
+                      onChange={(e) => setEditContactPhone(e.target.value)}
+                      className={getValidatedInputClass(
+                        editPhoneVal,
+                        'w-full px-2.5 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={editPhoneVal} />
+                  </div>
+                  <FieldErrorText validation={editPhoneVal} />
                 </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Website</label>
-                  <input value={editContactWebsite} onChange={(e) => setEditContactWebsite(e.target.value)} className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg" />
+                  <div className="relative">
+                    <input
+                      value={editContactWebsite}
+                      onChange={(e) => setEditContactWebsite(e.target.value)}
+                      className={getValidatedInputClass(
+                        editWebsiteVal,
+                        'w-full px-2.5 py-2 text-xs border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={editWebsiteVal} />
+                  </div>
+                  <FieldErrorText validation={editWebsiteVal} />
                 </div>
               </div>
 
               <div>
-                <label className="block font-medium text-slate-600 mb-1">Full Event Description</label>
-                <textarea rows={4} required value={editDesc} onChange={(e) => setEditDesc(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg" />
+                <label className="block font-medium text-slate-600 mb-1">
+                  Full Event Description <RequiredMark />
+                </label>
+                <div className="relative">
+                  <textarea
+                    rows={4}
+                    required
+                    value={editDesc}
+                    onChange={(e) => setEditDesc(e.target.value)}
+                    className={getValidatedInputClass(editDescVal)}
+                  />
+                  <FieldStatusIcon validation={editDescVal} multiline />
+                </div>
+                <FieldErrorText validation={editDescVal} />
               </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setEditingEvent(null)} className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg cursor-pointer">
                 Cancel
               </button>
-              <button type="submit" className="px-5 py-2 text-xs font-semibold bg-[#2563EB] text-white rounded-lg cursor-pointer">
+              <button
+                type="submit"
+                disabled={!isEditEventValid}
+                className="px-5 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white rounded-lg cursor-pointer"
+              >
                 Save Changes
               </button>
             </div>

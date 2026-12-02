@@ -30,7 +30,13 @@ import {
 import { useApp } from '../context/AppContext';
 import { buildDefaultRulesForEvent } from '../data/catalog';
 import { convertUsdToCurrency, formatCurrencyValue, t } from '../i18n/translations';
-import { db, handleFirestoreError, OperationType, signInWithGooglePopup } from '../lib/firebase';
+import {
+  db,
+  formatPermissionError,
+  handleFirestoreError,
+  OperationType,
+  signInWithGooglePopup,
+} from '../lib/firebase';
 import {
   completeBookingTransaction,
   reportReview,
@@ -39,7 +45,19 @@ import {
 } from '../services/firestoreService';
 import type { CouponRecord, PaymentProviderId, ReviewRecord, TicketRecord } from '../types/models';
 import { buildRulesSummaryText, downloadTicketPdf, generateQrDataUrl } from '../utils/pdfTicket';
+import {
+  validateCouponCodeInput,
+  validateOptionalText,
+  validateQuantityValue,
+  validateSellerCodeInput,
+} from '../utils/formValidation';
 import { EventRulesSection } from './EventRulesSection';
+import {
+  FieldErrorText,
+  FieldStatusIcon,
+  getValidatedInputClass,
+  RequiredMark,
+} from './ValidationIndicator';
 
 function IssuedQrThumbnail({ payload }: { payload: string }) {
   const [src, setSrc] = useState('');
@@ -54,6 +72,10 @@ interface ProviderStatus {
   id: PaymentProviderId;
   configured: boolean;
   supportedInCountry: boolean;
+}
+
+function extractCheckoutError(err: unknown): string {
+  return formatPermissionError(err, 'Checkout failed.');
 }
 
 export function EventDetailView() {
@@ -121,6 +143,7 @@ export function EventDetailView() {
   const [reviews, setReviews] = useState<ReviewRecord[]>([]);
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
+  const [reviewError, setReviewError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [checkoutError, setCheckoutError] = useState('');
   const [issuedTickets, setIssuedTickets] = useState<TicketRecord[]>([]);
@@ -140,7 +163,8 @@ export function EventDetailView() {
 
   useEffect(() => {
     if (eventTiers.length > 0 && !eventTiers.some((tItem) => tItem.id === selectedTierId)) {
-      setSelectedTierId(eventTiers[0].id);
+      const firstAvailable = eventTiers.find((tItem) => tItem.quantity - tItem.sold > 0) || eventTiers[0];
+      setSelectedTierId(firstAvailable.id);
     }
   }, [eventTiers, selectedTierId]);
 
@@ -148,6 +172,16 @@ export function EventDetailView() {
     () => eventTiers.find((tItem) => tItem.id === selectedTierId) || eventTiers[0],
     [eventTiers, selectedTierId]
   );
+
+  const selectedTierRemaining = selectedTier ? Math.max(0, selectedTier.quantity - selectedTier.sold) : 0;
+
+  useEffect(() => {
+    if (selectedTierRemaining > 0 && quantity > selectedTierRemaining) {
+      setQuantity(selectedTierRemaining);
+    } else if (quantity < 1) {
+      setQuantity(1);
+    }
+  }, [selectedTierRemaining, quantity]);
 
   // Fetch legal payment providers for event/user country
   useEffect(() => {
@@ -261,13 +295,18 @@ export function EventDetailView() {
       setCouponMessage('Please sign in first to validate a coupon.');
       return;
     }
-    const found = await validateCouponCode(event.id, couponInput);
-    if (!found) {
+    try {
+      const found = await validateCouponCode(event.id, couponInput);
+      if (!found) {
+        setAppliedCoupon(null);
+        setCouponMessage('Coupon code is invalid, expired, or reached max redemptions.');
+      } else {
+        setAppliedCoupon(found);
+        setCouponMessage(`Applied ${found.discountPct}% discount (${found.code}).`);
+      }
+    } catch (err) {
       setAppliedCoupon(null);
-      setCouponMessage('Coupon code is invalid, expired, or reached max redemptions.');
-    } else {
-      setAppliedCoupon(found);
-      setCouponMessage(`Applied ${found.discountPct}% discount (${found.code}).`);
+      setCouponMessage(formatPermissionError(err, 'Could not validate coupon code.'));
     }
   };
 
@@ -417,23 +456,73 @@ export function EventDetailView() {
 
       setCheckoutError('Local payment gateway requires merchant credentials in server configuration.');
     } catch (err) {
-      setCheckoutError(err instanceof Error ? err.message : 'Checkout failed.');
+      setCheckoutError(extractCheckoutError(err));
     } finally {
       setSubmitting(false);
     }
   };
 
+  const qtyMax = Math.max(1, Math.min(10, selectedTierRemaining || 1));
+  const quantityVal =
+    selectedTierRemaining === 0
+      ? { valid: false, error: 'Selected ticket tier is sold out.', showSuccess: false, showError: true }
+      : validateQuantityValue(quantity, 1, qtyMax, 'Quantity');
+  const sellerCodeVal = validateSellerCodeInput(sellerCodeInput);
+  const couponCodeVal = validateCouponCodeInput(couponInput, false);
+  const reviewCommentVal = validateOptionalText(reviewComment, 'Review comment', 1000, 3);
+
+  const selectedProviderMeta = countryProviders.find((p) => p.id === paymentProvider);
+  const isPaymentMethodReady =
+    calcResult.totalAmount === 0 ||
+    paymentProvider === 'free' ||
+    paymentProvider === 'test_mode' ||
+    Boolean(selectedProviderMeta?.configured);
+
+  const paymentMethodVal = isPaymentMethodReady
+    ? { valid: true, error: null, showSuccess: true, showError: false }
+    : {
+        valid: false,
+        error: `${paymentProvider.replace('_', ' ').toUpperCase()} requires server API keys. Select TEST MODE or a configured provider.`,
+        showSuccess: false,
+        showError: true,
+      };
+
+  const rulesAcceptanceVal = acceptedRules
+    ? { valid: true, error: null, showSuccess: true, showError: false }
+    : {
+        valid: false,
+        error: 'You must accept the event rules and policies before purchasing tickets.',
+        showSuccess: false,
+        showError: true,
+      };
+
+  const isBookingFormValid = Boolean(
+    event &&
+      event.status === 'published' &&
+      selectedTier &&
+      selectedTierRemaining > 0 &&
+      quantityVal.valid &&
+      sellerCodeVal.valid &&
+      isPaymentMethodReady &&
+      acceptedRules
+  );
+
   const handleSubmitReview = async () => {
-    if (!firebaseUser || !profile || !reviewComment.trim()) return;
-    await submitVerifiedReview({
-      eventId: event.id,
-      organizerId: event.organizerId,
-      authorName: profile.fullName,
-      rating: reviewRating,
-      comment: reviewComment.trim(),
-      verifiedPurchase: true,
-    });
-    setReviewComment('');
+    if (!firebaseUser || !profile || !reviewComment.trim() || !reviewCommentVal.valid) return;
+    setReviewError('');
+    try {
+      await submitVerifiedReview({
+        eventId: event.id,
+        organizerId: event.organizerId,
+        authorName: profile.fullName,
+        rating: reviewRating,
+        comment: reviewComment.trim(),
+        verifiedPurchase: true,
+      });
+      setReviewComment('');
+    } catch (err) {
+      setReviewError(formatPermissionError(err, 'Unable to submit review.'));
+    }
   };
 
   const activePhotoUrl = galleryImages[activeImageIdx] || event.posterUrl || '';
@@ -788,22 +877,30 @@ export function EventDetailView() {
                     ))}
                   </select>
                 </div>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={reviewComment}
-                    onChange={(e) => setReviewComment(e.target.value)}
-                    placeholder="Share your venue and match experience..."
-                    className="flex-1 px-3 py-2 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
-                  />
+                <div className="flex gap-2 items-start">
+                  <div className="flex-1">
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={reviewComment}
+                        onChange={(e) => setReviewComment(e.target.value)}
+                        placeholder="Share your venue and match experience..."
+                        className={getValidatedInputClass(reviewCommentVal)}
+                      />
+                      <FieldStatusIcon validation={reviewCommentVal} />
+                    </div>
+                    <FieldErrorText validation={reviewCommentVal} />
+                  </div>
                   <button
                     type="button"
+                    disabled={!reviewComment.trim() || !reviewCommentVal.valid}
                     onClick={handleSubmitReview}
-                    className="px-4 py-2 text-xs font-semibold bg-[#09142B] text-white rounded-lg hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                    className="px-4 py-2 text-xs font-semibold bg-[#09142B] text-white rounded-lg hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
                   >
                     Post Review
                   </button>
                 </div>
+                {reviewError && <p className="text-xs text-red-700 font-medium">{reviewError}</p>}
               </div>
             )}
 
@@ -823,7 +920,14 @@ export function EventDetailView() {
                       </div>
                       <button
                         type="button"
-                        onClick={() => reportReview(rev.id)}
+                        onClick={async () => {
+                          setReviewError('');
+                          try {
+                            await reportReview(rev.id);
+                          } catch (err) {
+                            setReviewError(formatPermissionError(err, 'Unable to report review.'));
+                          }
+                        }}
                         className="text-slate-400 hover:text-red-600 cursor-pointer"
                       >
                         {rev.reported ? 'Reported' : 'Report'}
@@ -937,43 +1041,68 @@ export function EventDetailView() {
               {/* Quantity & Seller Code */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Quantity</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Quantity <RequiredMark />
+                  </label>
                   <select
                     value={quantity}
-                    onChange={(e) => setQuantity(Number(e.target.value))}
-                    className="w-full px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                    disabled={selectedTierRemaining === 0}
+                    onChange={(e) => setQuantity(Math.max(1, Math.min(selectedTierRemaining || 1, Number(e.target.value))))}
+                    className={`w-full px-3 py-2 text-sm font-mono bg-slate-50 border rounded-lg focus:outline-none disabled:opacity-50 ${
+                      quantityVal.showError ? 'border-red-500' : 'border-emerald-500'
+                    }`}
                   >
                     {[1, 2, 3, 4, 5, 6, 8, 10].map((q) => (
-                      <option key={q} value={q}>{q}</option>
+                      <option key={q} value={q} disabled={selectedTierRemaining > 0 && q > selectedTierRemaining}>
+                        {q}
+                      </option>
                     ))}
                   </select>
+                  <FieldErrorText validation={quantityVal} />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Seller Code (Optional)</label>
-                  <input
-                    type="text"
-                    value={sellerCodeInput}
-                    onChange={(e) => setSellerCodeInput(e.target.value.toUpperCase())}
-                    placeholder="SLR-XXXXX"
-                    className="w-full px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg"
-                  />
+                  <div className="relative">
+                    <input
+                      type="text"
+                      value={sellerCodeInput}
+                      onChange={(e) => setSellerCodeInput(e.target.value.toUpperCase())}
+                      placeholder="SLR-XXXXX"
+                      className={getValidatedInputClass(
+                        sellerCodeVal,
+                        'w-full px-3 py-2 text-sm font-mono bg-slate-50 border rounded-lg focus:outline-none transition-colors'
+                      )}
+                    />
+                    <FieldStatusIcon validation={sellerCodeVal} />
+                  </div>
+                  <FieldErrorText validation={sellerCodeVal} />
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Discount Coupon (Try GLOBAL100 on Dubai Cricket)</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={couponInput}
-                    onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
-                    placeholder="Enter promo code"
-                    className="flex-1 px-3 py-2 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg"
-                  />
+                <div className="flex gap-2 items-start">
+                  <div className="flex-1">
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={couponInput}
+                        onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                        placeholder="Enter promo code"
+                        className={getValidatedInputClass(
+                          couponCodeVal,
+                          'w-full px-3 py-2 text-sm font-mono bg-slate-50 border rounded-lg focus:outline-none transition-colors'
+                        )}
+                      />
+                      <FieldStatusIcon validation={couponCodeVal} />
+                    </div>
+                    <FieldErrorText validation={couponCodeVal} />
+                  </div>
                   <button
                     type="button"
+                    disabled={!couponInput.trim() || !couponCodeVal.valid}
                     onClick={handleApplyCoupon}
-                    className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-[#09142B] rounded-lg cursor-pointer"
+                    className="px-4 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 disabled:opacity-50 disabled:cursor-not-allowed text-[#09142B] rounded-lg cursor-pointer"
                   >
                     Apply
                   </button>
@@ -1011,9 +1140,18 @@ export function EventDetailView() {
               {calcResult.totalAmount > 0 && (
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between text-xs text-slate-600">
-                    <span className="font-medium">Payment Method ({event.country})</span>
-                    <span className="inline-flex items-center gap-1 text-slate-400">
-                      <Lock className="w-3 h-3" /> Encrypted Checkout
+                    <span className="font-medium">
+                      Payment Method ({event.country}) <RequiredMark />
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      {paymentMethodVal.showSuccess ? (
+                        <span className="text-emerald-600 font-bold text-xs">✓ Ready</span>
+                      ) : (
+                        <span className="text-red-600 font-bold text-xs">❌ Key Required</span>
+                      )}
+                      <span className="inline-flex items-center gap-1 text-slate-400">
+                        <Lock className="w-3 h-3" /> Encrypted Checkout
+                      </span>
                     </span>
                   </div>
 
@@ -1023,7 +1161,7 @@ export function EventDetailView() {
                     onClick={() => setPaymentProvider('test_mode')}
                     className={`w-full p-3 rounded-lg border text-start transition-colors cursor-pointer ${
                       paymentProvider === 'test_mode'
-                        ? 'border-amber-500 bg-amber-50 text-[#09142B]'
+                        ? 'border-emerald-500 bg-amber-50 text-[#09142B]'
                         : 'border-slate-200 bg-white text-slate-700 hover:border-amber-300'
                     }`}
                   >
@@ -1047,7 +1185,9 @@ export function EventDetailView() {
                         onClick={() => setPaymentProvider(prov.id)}
                         className={`p-2.5 text-xs font-semibold rounded-lg border text-start transition-colors cursor-pointer ${
                           paymentProvider === prov.id
-                            ? 'border-[#2563EB] bg-blue-50 text-[#09142B]'
+                            ? prov.configured
+                              ? 'border-emerald-500 bg-blue-50 text-[#09142B]'
+                              : 'border-red-500 bg-red-50/40 text-[#09142B]'
                             : 'border-slate-200 text-slate-700 hover:border-slate-300'
                         }`}
                       >
@@ -1058,15 +1198,31 @@ export function EventDetailView() {
                       </button>
                     ))}
                   </div>
+                  <FieldErrorText validation={paymentMethodVal} />
                 </div>
               )}
 
               {/* Mandatory Event Rules Acceptance */}
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs">
+              <div
+                className={`p-3.5 border rounded-lg space-y-2 text-xs transition-colors ${
+                  rulesAcceptanceVal.showError
+                    ? 'bg-red-50/25 border-red-500'
+                    : 'bg-emerald-50/30 border-emerald-500'
+                }`}
+              >
                 <div className="flex items-center justify-between text-[11px] text-slate-500">
-                  <span className="font-semibold text-[#09142B]">{t(language, 'eventRulesPolicies')}</span>
-                  <span>
-                    {ageHeadline} · {event.refundPolicy.replace('_', ' ')}
+                  <span className="font-semibold text-[#09142B]">
+                    {t(language, 'eventRulesPolicies')} <RequiredMark />
+                  </span>
+                  <span className="inline-flex items-center gap-2">
+                    <span>
+                      {ageHeadline} · {event.refundPolicy.replace('_', ' ')}
+                    </span>
+                    {acceptedRules ? (
+                      <span className="text-emerald-600 font-extrabold text-sm">✓</span>
+                    ) : (
+                      <span className="text-red-600 font-bold">❌</span>
+                    )}
                   </span>
                 </div>
                 <label className="flex items-start gap-2.5 cursor-pointer select-none text-slate-700 leading-relaxed">
@@ -1081,6 +1237,7 @@ export function EventDetailView() {
                   />
                   <span>{t(language, 'acceptRulesCheckbox')}</span>
                 </label>
+                <FieldErrorText validation={rulesAcceptanceVal} />
               </div>
 
               {checkoutError && (
@@ -1092,19 +1249,21 @@ export function EventDetailView() {
 
               <button
                 type="button"
-                disabled={submitting || event.status !== 'published'}
+                disabled={submitting || (Boolean(firebaseUser) && !isBookingFormValid)}
                 onClick={handleCheckout}
-                className="w-full py-3 px-4 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+                className="w-full py-3 px-4 bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
               >
                 {!firebaseUser
                   ? 'Sign In to Book Ticket'
-                  : submitting
-                    ? 'Processing...'
-                    : calcResult.totalAmount === 0
-                      ? 'Confirm Free Ticket & Generate QR'
-                      : paymentProvider === 'test_mode'
-                        ? 'Complete Booking (TEST MODE)'
-                        : `Continue with ${paymentProvider.replace('_', ' ')}`}
+                  : selectedTierRemaining === 0
+                    ? 'Sold Out'
+                    : submitting
+                      ? 'Processing...'
+                      : calcResult.totalAmount === 0
+                        ? 'Confirm Free Ticket & Generate QR'
+                        : paymentProvider === 'test_mode'
+                          ? 'Complete Booking (TEST MODE)'
+                          : `Continue with ${paymentProvider.replace('_', ' ')}`}
               </button>
             </>
           )}

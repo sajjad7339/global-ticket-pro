@@ -29,10 +29,51 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isBootstrapAdmin() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'www.mabsharsound@gmail.com';
+    }
+
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isNotSuspended() {
+      return isBootstrapAdmin() || !userExists() || userData().status != 'suspended';
+    }
+
+    function isAccountActivated() {
+      return isBootstrapAdmin() || !userExists() || userData().status == 'active';
+    }
+
+    function organizerExists() {
+      return exists(/databases/$(database)/documents/organizers/$(request.auth.uid));
+    }
+
+    function organizerData() {
+      return get(/databases/$(database)/documents/organizers/$(request.auth.uid)).data;
+    }
+
+    function isApprovedOrganizer() {
+      return isBootstrapAdmin() || (
+        userExists() &&
+        userData().status == 'active' &&
+        userData().role in ['organizer', 'super_admin'] &&
+        organizerExists() &&
+        organizerData().approvalStatus == 'approved'
+      );
+    }
+
     function isAdmin() {
       return isVerified() && (
-        request.auth.token.email == 'www.mabsharsound@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        isBootstrapAdmin() ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (!userExists() || userData().status == 'active')) ||
+        (userExists() && userData().role == 'super_admin' && userData().status == 'active')
       );
     }
 
@@ -89,7 +130,7 @@ service cloud.firestore {
         && isStr(d.organizationName, 2, 140)
         && isStr(d.country, 2, 80)
         && (!('city' in d) || isStr(d.city, 0, 80))
-        && d.approvalStatus in ['pending', 'approved', 'suspended']
+        && d.approvalStatus in ['pending', 'approved', 'suspended', 'rejected']
         && d.subscriptionPlan in ['starter', 'pro', 'enterprise']
         && d.eventLimit is number && d.eventLimit >= 1 && d.eventLimit <= 10000
         && (!('ratingAvg' in d) || (d.ratingAvg is number && d.ratingAvg >= 0 && d.ratingAvg <= 5))
@@ -144,7 +185,7 @@ service cloud.firestore {
         && d.categoryGroup in ['SPORTS', 'GAMING', 'OTHER']
         && isStr(d.category, 2, 64)
         && isStr(d.description, 10, 4000)
-        && (!('posterUrl' in d) || isStr(d.posterUrl, 0, 500))
+        && (!('posterUrl' in d) || isStr(d.posterUrl, 0, 1000))
         && (!('galleryUrls' in d) || (d.galleryUrls is list && d.galleryUrls.size() <= 8 && (d.galleryUrls.size() == 0 || d.galleryUrls[0] is string)))
         && (!('participatingTeams' in d) || (d.participatingTeams is list && d.participatingTeams.size() <= 24 && (d.participatingTeams.size() == 0 || d.participatingTeams[0] is string)))
         && (!('highlights' in d) || (d.highlights is list && d.highlights.size() <= 16 && (d.highlights.size() == 0 || d.highlights[0] is string)))
@@ -160,7 +201,7 @@ service cloud.firestore {
         && d.basePrice is number && d.basePrice >= 0
         && d.totalQuantity is number && d.totalQuantity >= 1 && d.totalQuantity <= 1000000
         && d.soldQuantity is number && d.soldQuantity >= 0 && d.soldQuantity <= d.totalQuantity
-        && d.status in ['draft', 'published', 'paused', 'cancelled', 'completed']
+        && d.status in ['draft', 'published', 'paused', 'cancelled', 'completed', 'rejected']
         && (!('featured' in d) || d.featured is bool)
         && (!('trending' in d) || d.trending is bool)
         && d.refundPolicy in ['flexible', 'moderate', 'strict', 'no_refund']
@@ -441,66 +482,76 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId && isValidUser(incoming())
         && incoming().uid == request.auth.uid
-        && incoming().status == 'active'
-        && (incoming().role in ['customer', 'organizer', 'seller', 'player'] || (incoming().role == 'super_admin' && request.auth.token.email == 'www.mabsharsound@gmail.com'));
+        && (
+          (isBootstrapAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
+          (incoming().role in ['customer', 'organizer', 'seller', 'player']
+            && incoming().status in ['active', 'pending_kyc']
+            && incoming().kycStatus == 'unverified')
+        );
       allow update: if isVerified() && isValidId(userId) && isValidUser(incoming())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
-        && (isAdmin() || (request.auth.uid == userId
-          && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'avatarUrl', 'country', 'city', 'language', 'currency', 'role', 'kycStatus', 'updatedAt'])
-          && incoming().role in ['customer', 'organizer', 'seller', 'player']
-          && incoming().status == existing().status));
+        && (
+          isAdmin() ||
+          (request.auth.uid == userId
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'avatarUrl', 'country', 'city', 'language', 'currency', 'role', 'kycStatus', 'updatedAt'])
+            && incoming().role in ['customer', 'organizer', 'seller', 'player']
+            && incoming().status == existing().status
+            && (incoming().kycStatus == existing().kycStatus || (existing().kycStatus in ['unverified', 'rejected'] && incoming().kycStatus == 'pending')))
+        );
       allow delete: if isAdmin() && isValidId(userId);
     }
 
     match /users_public/{userId} {
-      allow get: if isValidId(userId) && resource.data.uid is string;
+      allow get: if isValidId(userId) && (resource == null || resource.data.uid is string);
       allow list: if resource.data.uid is string;
-      allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId && isValidUserPublic(incoming()) && incoming().uid == request.auth.uid && (incoming().role != 'super_admin' || request.auth.token.email == 'www.mabsharsound@gmail.com');
+      allow create: if isVerified() && isValidId(userId) && isValidUserPublic(incoming())
+        && incoming().uid == userId
+        && ((request.auth.uid == userId && incoming().role != 'super_admin' && incoming().verifiedBadge == false) || isAdmin());
       allow update: if isVerified() && isValidId(userId) && isValidUserPublic(incoming()) && incoming().uid == existing().uid
-        && (isAdmin() || (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'country', 'updatedAt']) && incoming().role == existing().role && incoming().verifiedBadge == existing().verifiedBadge));
+        && ((request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'country', 'updatedAt']) && incoming().role == existing().role && incoming().verifiedBadge == existing().verifiedBadge) || isAdmin());
       allow delete: if isAdmin() && isValidId(userId);
     }
 
     match /admins/{userId} {
-      allow get: if isValidId(userId) && isAdmin();
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow list: if isAdmin();
-      allow create, update: if isAdmin() && isValidId(userId) && isValidAdmin(incoming());
+      allow create, update: if isAdmin() && isValidId(userId) && isValidAdmin(incoming()) && incoming().uid == userId;
       allow delete: if isAdmin() && isValidId(userId);
     }
 
     match /organizers/{organizerId} {
-      allow get: if isValidId(organizerId) && (resource.data.approvalStatus == 'approved' || (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+      allow get: if isValidId(organizerId) && (resource == null || resource.data.approvalStatus == 'approved' || (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin());
       allow list: if resource.data.approvalStatus == 'approved' || (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
       allow create: if isVerified() && isValidId(organizerId) && isValidOrganizer(incoming())
-        && (incoming().userId == request.auth.uid || isAdmin())
-        && (incoming().approvalStatus == 'pending' || isAdmin());
+        && ((incoming().userId == request.auth.uid && incoming().approvalStatus == 'pending' && isAccountActivated()) || isAdmin());
       allow update: if isVerified() && isValidId(organizerId) && isValidOrganizer(incoming())
         && incoming().id == existing().id && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt
-        && (isAdmin() || (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['organizationName', 'country', 'city', 'updatedAt'])));
+        && ((existing().userId == request.auth.uid && isAccountActivated() && !(existing().approvalStatus in ['suspended', 'rejected']) && incoming().diff(existing()).affectedKeys().hasOnly(['organizationName', 'country', 'city', 'updatedAt'])) || isAdmin());
       allow delete: if isAdmin() && isValidId(organizerId);
     }
 
     match /sellers/{sellerId} {
-      allow get: if isValidId(sellerId) && isSignedIn() && (resource.data.status == 'active' || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(sellerId) && isSignedIn() && (resource == null || resource.data.status == 'active' || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.status == 'active' || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(sellerId) && isValidSeller(incoming()) && (incoming().organizerId == request.auth.uid || incoming().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(sellerId) && isValidSeller(incoming()) && (((incoming().organizerId == request.auth.uid || incoming().userId == request.auth.uid) && isAccountActivated()) || isAdmin());
       allow update: if isVerified() && isValidId(sellerId) && isValidSeller(incoming())
         && incoming().id == existing().id && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
         && (isAdmin()
-          || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['commissionPct', 'status', 'updatedAt']))
-          || (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'status', 'totalSalesCount', 'totalCommissionUsd', 'updatedAt']))
-          || (existing().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['totalSalesCount', 'totalCommissionUsd', 'updatedAt']) && incoming().totalSalesCount >= existing().totalSalesCount));
+          || (isAccountActivated() && existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['commissionPct', 'status', 'updatedAt']))
+          || (isAccountActivated() && existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'status', 'totalSalesCount', 'totalCommissionUsd', 'updatedAt']))
+          || (isAccountActivated() && existing().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['totalSalesCount', 'totalCommissionUsd', 'updatedAt']) && incoming().totalSalesCount >= existing().totalSalesCount));
       allow delete: if isAdmin() && isValidId(sellerId);
     }
 
     match /players/{playerId} {
-      allow get: if isValidId(playerId) && isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.status in ['confirmed', 'checked_in'] || isAdmin());
+      allow get: if isValidId(playerId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.status in ['confirmed', 'checked_in'] || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.status in ['confirmed', 'checked_in'] || isAdmin());
-      allow create: if isVerified() && isValidId(playerId) && isValidPlayer(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(playerId) && isValidPlayer(incoming())
         && incoming().userId == request.auth.uid
         && exists(/databases/$(database)/documents/events/$(incoming().eventId));
-      allow update: if isVerified() && isValidId(playerId) && isValidPlayer(incoming())
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(playerId) && isValidPlayer(incoming())
         && incoming().id == existing().id && incoming().userId == existing().userId && incoming().eventId == existing().eventId && incoming().createdAt == existing().createdAt
         && (isAdmin()
           || (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['gamerOrPlayerTag', 'teamName', 'division', 'updatedAt']))
@@ -509,78 +560,110 @@ service cloud.firestore {
     }
 
     match /events/{eventId} {
-      allow get: if isValidId(eventId) && (resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin());
+      allow get: if isValidId(eventId) && (resource == null || resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin());
       allow list: if resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
       allow create: if isVerified() && isValidId(eventId) && isValidEvent(incoming())
-        && (incoming().organizerId == request.auth.uid || isAdmin())
-        && incoming().soldQuantity == 0;
+        && (isAdmin() || (incoming().soldQuantity == 0 && incoming().organizerId == request.auth.uid && isApprovedOrganizer()));
       allow update: if isVerified() && isValidId(eventId) && isValidEvent(incoming())
         && incoming().id == existing().id && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
-        && (isAdmin()
-          || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'shortDescription', 'categoryGroup', 'category', 'description', 'posterUrl', 'galleryUrls', 'participatingTeams', 'highlights', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'doorsOpenTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'status', 'refundPolicy', 'minimumAge', 'ageRestrictionNote', 'contactEmail', 'contactPhone', 'contactWebsite', 'taxRatePct', 'licenseCode', 'updatedAt']))
-          || (incoming().diff(existing()).affectedKeys().hasOnly(['soldQuantity', 'updatedAt']) && incoming().soldQuantity >= existing().soldQuantity && incoming().soldQuantity <= existing().totalQuantity)
-          || (incoming().diff(existing()).affectedKeys().hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])));
+        && (
+          isAdmin()
+          || (existing().organizerId == request.auth.uid && isApprovedOrganizer() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'shortDescription', 'categoryGroup', 'category', 'description', 'posterUrl', 'galleryUrls', 'participatingTeams', 'highlights', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'doorsOpenTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'status', 'refundPolicy', 'minimumAge', 'ageRestrictionNote', 'contactEmail', 'contactPhone', 'contactWebsite', 'taxRatePct', 'licenseCode', 'updatedAt']))
+          || (isAccountActivated() && existing().status == 'published' && incoming().diff(existing()).affectedKeys().hasOnly(['soldQuantity', 'updatedAt']) && incoming().soldQuantity >= existing().soldQuantity && incoming().soldQuantity <= existing().totalQuantity)
+          || (isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['ratingAvg', 'reviewCount', 'updatedAt']))
+        );
       allow delete: if isAdmin() && isValidId(eventId);
     }
 
     match /event_rules/{ruleId} {
-      allow get: if isValidId(ruleId) && resource.data.eventId is string;
-      allow list: if resource.data.eventId is string;
+      allow get: if isValidId(ruleId) && (
+        resource == null ||
+        resource.data.eventId is string ||
+        resource.data.sortOrder >= 0 ||
+        (isSignedIn() && resource.data.organizerId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if resource.data.eventId is string || resource.data.sortOrder >= 0 || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
       allow create: if isVerified() && isValidId(ruleId) && isValidEventRule(incoming())
-        && existsAfter(/databases/$(database)/documents/events/$(incoming().eventId))
-        && (isAdmin() || (incoming().organizerId == request.auth.uid && getAfter(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid));
+        && (
+          (isAdmin() && existsAfter(/databases/$(database)/documents/events/$(incoming().eventId)))
+          || (incoming().organizerId == request.auth.uid
+            && isApprovedOrganizer()
+            && getAfter(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid)
+        );
       allow update: if isVerified() && isValidId(ruleId) && isValidEventRule(incoming())
         && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
-        && (isAdmin() || (get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid
-          && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'templateKey', 'title', 'description', 'minimumAge', 'transferAllowed', 'prohibitedItems', 'mandatory', 'sortOrder', 'updatedAt'])));
+        && (
+          isAdmin()
+          || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'templateKey', 'title', 'description', 'minimumAge', 'transferAllowed', 'prohibitedItems', 'mandatory', 'sortOrder', 'updatedAt']))
+        );
       allow delete: if isVerified() && isValidId(ruleId)
-        && (isAdmin() || get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid);
+        && (isAdmin() || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid));
     }
 
     match /event_categories/{categoryId} {
-      allow get: if isValidId(categoryId) && (resource.data.active == true || isAdmin());
+      allow get: if isValidId(categoryId) && (resource == null || resource.data.active == true || isAdmin());
       allow list: if resource.data.active == true || isAdmin();
       allow create, update: if isAdmin() && isValidId(categoryId) && isValidEventCategory(incoming());
       allow delete: if isAdmin() && isValidId(categoryId);
     }
 
     match /ticket_types/{ticketTypeId} {
-      allow get: if isValidId(ticketTypeId) && (resource.data.quantity >= 0 || isAdmin());
-      allow list: if resource.data.quantity >= 0 || isAdmin();
+      allow get: if isValidId(ticketTypeId) && (
+        resource == null ||
+        resource.data.eventId is string ||
+        resource.data.quantity >= 0 ||
+        (isSignedIn() && resource.data.organizerId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if resource.data.eventId is string || resource.data.quantity >= 0 || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
       allow create: if isVerified() && isValidId(ticketTypeId) && isValidTicketType(incoming())
-        && (incoming().organizerId == request.auth.uid || isAdmin())
-        && existsAfter(/databases/$(database)/documents/events/$(incoming().eventId));
+        && (
+          isAdmin()
+          || (incoming().sold == 0
+            && incoming().organizerId == request.auth.uid
+            && isApprovedOrganizer()
+            && getAfter(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid)
+        );
       allow update: if isVerified() && isValidId(ticketTypeId) && isValidTicketType(incoming())
         && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
-        && (isAdmin()
-          || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'currency', 'quantity', 'perks', 'updatedAt']))
-          || (incoming().diff(existing()).affectedKeys().hasOnly(['sold', 'updatedAt']) && incoming().sold > existing().sold && incoming().sold <= existing().quantity));
-      allow delete: if isAdmin() && isValidId(ticketTypeId);
+        && (
+          isAdmin()
+          || (isApprovedOrganizer()
+            && (existing().organizerId == request.auth.uid || get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid)
+            && incoming().sold == existing().sold
+            && incoming().quantity >= existing().sold
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'currency', 'quantity', 'perks', 'updatedAt']))
+          || (isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['sold', 'updatedAt']) && incoming().sold > existing().sold && incoming().sold <= existing().quantity)
+        );
+      allow delete: if isVerified() && isValidId(ticketTypeId)
+        && (isAdmin() || (existing().sold == 0 && isApprovedOrganizer() && (existing().organizerId == request.auth.uid || get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid)));
     }
 
     match /tickets/{ticketId} {
-      allow get: if isValidId(ticketId) && isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(ticketId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(ticketId) && isValidTicket(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(ticketId) && isValidTicket(incoming())
         && incoming().userId == request.auth.uid
         && incoming().entryStatus == 'valid'
         && exists(/databases/$(database)/documents/events/$(incoming().eventId))
         && existsAfter(/databases/$(database)/documents/bookings/$(incoming().bookingId));
-      allow update: if isVerified() && isValidId(ticketId) && isValidTicket(incoming())
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(ticketId) && isValidTicket(incoming())
         && incoming().id == existing().id && incoming().ticketNumber == existing().ticketNumber && incoming().qrSignature == existing().qrSignature && incoming().userId == existing().userId
         && (isAdmin()
           || (existing().organizerId == request.auth.uid && existing().entryStatus == 'valid' && incoming().entryStatus == 'used' && incoming().diff(existing()).affectedKeys().hasOnly(['entryStatus', 'scannedAt', 'scannedBy', 'updatedAt']))
-          || (existing().userId == request.auth.uid && existing().entryStatus == 'valid' && incoming().diff(existing()).affectedKeys().hasOnly(['paymentStatus', 'entryStatus', 'updatedAt'])));
+          || (existing().organizerId == request.auth.uid && existing().entryStatus == 'valid' && incoming().entryStatus == 'cancelled' && incoming().paymentStatus == 'refunded' && incoming().diff(existing()).affectedKeys().hasOnly(['entryStatus', 'paymentStatus', 'updatedAt'])));
       allow delete: if isAdmin() && isValidId(ticketId);
     }
 
     match /bookings/{bookingId} {
-      allow get: if isValidId(bookingId) && isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(bookingId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(bookingId) && isValidBooking(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(bookingId) && isValidBooking(incoming())
         && incoming().userId == request.auth.uid
         && exists(/databases/$(database)/documents/events/$(incoming().eventId));
-      allow update: if isVerified() && isValidId(bookingId) && isValidBooking(incoming())
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(bookingId) && isValidBooking(incoming())
         && incoming().id == existing().id && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt
         && (isAdmin()
           || (existing().userId == request.auth.uid && existing().status == 'confirmed' && incoming().status == 'refund_requested' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
@@ -589,9 +672,9 @@ service cloud.firestore {
     }
 
     match /payments/{paymentId} {
-      allow get: if isValidId(paymentId) && isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(paymentId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(paymentId) && isValidPayment(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(paymentId) && isValidPayment(incoming())
         && incoming().userId == request.auth.uid
         && existsAfter(/databases/$(database)/documents/bookings/$(incoming().bookingId));
       allow update: if isAdmin() && isValidId(paymentId) && isValidPayment(incoming());
@@ -599,13 +682,13 @@ service cloud.firestore {
     }
 
     match /refunds/{refundId} {
-      allow get: if isValidId(refundId) && isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(refundId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(refundId) && isValidRefund(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(refundId) && isValidRefund(incoming())
         && incoming().userId == request.auth.uid
         && incoming().status == 'requested'
         && exists(/databases/$(database)/documents/bookings/$(incoming().bookingId));
-      allow update: if isVerified() && isValidId(refundId) && isValidRefund(incoming())
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(refundId) && isValidRefund(incoming())
         && existing().status == 'requested'
         && incoming().id == existing().id && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt
         && (isAdmin() || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
@@ -613,27 +696,33 @@ service cloud.firestore {
     }
 
     match /commissions/{commissionId} {
-      allow get: if isValidId(commissionId) && (resource.data.type == 'config' || isAdmin());
+      allow get: if isValidId(commissionId) && (resource == null || resource.data.type == 'config' || isAdmin());
       allow list: if resource.data.type == 'config' || isAdmin();
-      allow create: if isVerified() && isValidId(commissionId) && isValidCommission(incoming()) && (incoming().type == 'ledger' || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(commissionId) && isValidCommission(incoming()) && (incoming().type == 'ledger' || isAdmin());
       allow update: if isAdmin() && isValidId(commissionId) && isValidCommission(incoming());
       allow delete: if isAdmin() && isValidId(commissionId);
     }
 
     match /wallets/{walletId} {
-      allow get: if isValidId(walletId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow get: if isValidId(walletId) && isSignedIn() && (
+        walletId == 'wallet_' + request.auth.uid ||
+        walletId == 'wallet_seller_' + request.auth.uid ||
+        resource == null ||
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(walletId) && isValidWallet(incoming()) && (incoming().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(walletId) && isValidWallet(incoming()) && ((incoming().userId == request.auth.uid && isAccountActivated()) || isAdmin());
       allow update: if isVerified() && isValidId(walletId) && isValidWallet(incoming())
         && incoming().id == existing().id && incoming().userId == existing().userId
-        && (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['totalEarnings', 'availableBalance', 'pendingBalance', 'withdrawnAmount', 'updatedAt']));
+        && ((existing().userId == request.auth.uid && isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['totalEarnings', 'availableBalance', 'pendingBalance', 'withdrawnAmount', 'updatedAt'])) || isAdmin());
       allow delete: if isAdmin() && isValidId(walletId);
     }
 
     match /payouts/{payoutId} {
-      allow get: if isValidId(payoutId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow get: if isValidId(payoutId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(payoutId) && isValidPayout(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(payoutId) && isValidPayout(incoming())
         && incoming().userId == request.auth.uid
         && incoming().status == 'pending'
         && exists(/databases/$(database)/documents/wallets/$(incoming().walletId));
@@ -642,51 +731,52 @@ service cloud.firestore {
     }
 
     match /coupons/{couponId} {
-      allow get: if isValidId(couponId) && isSignedIn() && (resource.data.active == true || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(couponId) && isSignedIn() && (resource == null || resource.data.active == true || resource.data.organizerId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.active == true || resource.data.organizerId == request.auth.uid || isAdmin());
       allow create: if isVerified() && isValidId(couponId) && isValidCoupon(incoming())
-        && (incoming().organizerId == request.auth.uid || isAdmin())
-        && exists(/databases/$(database)/documents/events/$(incoming().eventId));
+        && (exists(/databases/$(database)/documents/events/$(incoming().eventId)) || existsAfter(/databases/$(database)/documents/events/$(incoming().eventId)))
+        && (isAdmin() || (incoming().organizerId == request.auth.uid && isAccountActivated() && get(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid));
       allow update: if isVerified() && isValidId(couponId) && isValidCoupon(incoming())
         && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId
         && (isAdmin()
-          || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'maxUses', 'discountPct', 'expiresAt']))
-          || (incoming().diff(existing()).affectedKeys().hasOnly(['usedCount']) && incoming().usedCount == existing().usedCount + 1 && incoming().usedCount <= existing().maxUses));
+          || (isAccountActivated() && existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'maxUses', 'discountPct', 'expiresAt']))
+          || (isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount']) && incoming().usedCount == existing().usedCount + 1 && incoming().usedCount <= existing().maxUses));
       allow delete: if isAdmin() && isValidId(couponId);
     }
 
     match /reviews/{reviewId} {
-      allow get: if isValidId(reviewId) && (resource.data.verifiedPurchase == true || isAdmin());
+      allow get: if isValidId(reviewId) && (resource == null || resource.data.verifiedPurchase == true || isAdmin());
       allow list: if resource.data.verifiedPurchase == true || isAdmin();
-      allow create: if isVerified() && isValidId(reviewId) && isValidReview(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(reviewId) && isValidReview(incoming())
         && incoming().userId == request.auth.uid
         && incoming().reported == false
         && exists(/databases/$(database)/documents/events/$(incoming().eventId));
-      allow update: if isVerified() && isValidId(reviewId) && isValidReview(incoming())
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(reviewId) && isValidReview(incoming())
         && incoming().id == existing().id && incoming().userId == existing().userId
-        && (isAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['reported']));
+        && (isAdmin() || (incoming().reported == true && incoming().diff(existing()).affectedKeys().hasOnly(['reported'])));
       allow delete: if isAdmin() && isValidId(reviewId);
     }
 
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow get: if isValidId(notificationId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isVerified() && isValidId(notificationId) && isValidNotification(incoming());
-      allow update: if isVerified() && isValidId(notificationId) && isValidNotification(incoming())
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(notificationId) && isValidNotification(incoming())
+        && (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(notificationId) && isValidNotification(incoming())
         && (existing().userId == request.auth.uid || isAdmin())
         && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
       allow delete: if isAdmin() && isValidId(notificationId);
     }
 
     match /countries/{countryId} {
-      allow get: if isValidId(countryId) && (resource.data.enabled == true || isAdmin());
+      allow get: if isValidId(countryId) && (resource == null || resource.data.enabled == true || isAdmin());
       allow list: if resource.data.enabled == true || isAdmin();
       allow create, update: if isAdmin() && isValidId(countryId) && isValidCountry(incoming());
       allow delete: if isAdmin() && isValidId(countryId);
     }
 
     match /currencies/{currencyId} {
-      allow get: if isValidId(currencyId) && (resource.data.enabled == true || isAdmin());
+      allow get: if isValidId(currencyId) && (resource == null || resource.data.enabled == true || isAdmin());
       allow list: if resource.data.enabled == true || isAdmin();
       allow create, update: if isAdmin() && isValidId(currencyId) && isValidCurrency(incoming());
       allow delete: if isAdmin() && isValidId(currencyId);

@@ -3,9 +3,16 @@ import { collection, doc, getDocs, query, updateDoc, where } from 'firebase/fire
 import jsQR from 'jsqr';
 import { Camera, CheckCircle2, CloudOff, RefreshCw, ShieldAlert, Upload, Wifi } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { db, signInWithGooglePopup } from '../lib/firebase';
+import { db, formatPermissionError, signInWithGooglePopup } from '../lib/firebase';
 import { verifyAndCheckInTicket } from '../services/firestoreService';
 import type { TicketRecord } from '../types/models';
+import { validateRequiredText } from '../utils/formValidation';
+import {
+  FieldErrorText,
+  FieldStatusIcon,
+  getValidatedInputClass,
+  RequiredMark,
+} from './ValidationIndicator';
 
 const OFFLINE_CACHE_KEY = 'gtp_offline_tickets_cache';
 const OFFLINE_QUEUE_KEY = 'gtp_offline_checkin_queue';
@@ -107,19 +114,33 @@ export function QrScannerView() {
     }
 
     // Online verification via HMAC server + Firestore atomic update
-    const res = await verifyAndCheckInTicket(payload, selectedEventId || undefined);
-    setScanResult(res);
-    setScanHistory((prev) => [
-      {
-        at: new Date().toLocaleTimeString(),
-        ok: res.ok,
-        status: res.status,
-        ticketNumber: res.ticket?.ticketNumber,
-        holder: res.ticket?.customerName,
-        message: res.message,
-      },
-      ...prev.slice(0, 9),
-    ]);
+    try {
+      const res = await verifyAndCheckInTicket(payload, selectedEventId || undefined);
+      setScanResult(res);
+      setScanHistory((prev) => [
+        {
+          at: new Date().toLocaleTimeString(),
+          ok: res.ok,
+          status: res.status,
+          ticketNumber: res.ticket?.ticketNumber,
+          holder: res.ticket?.customerName,
+          message: res.message,
+        },
+        ...prev.slice(0, 9),
+      ]);
+    } catch (err) {
+      const readable = formatPermissionError(err, 'Ticket verification failed.');
+      setScanResult({ ok: false, status: 'permission_denied', message: readable });
+      setScanHistory((prev) => [
+        {
+          at: new Date().toLocaleTimeString(),
+          ok: false,
+          status: 'permission_denied',
+          message: readable,
+        },
+        ...prev.slice(0, 9),
+      ]);
+    }
   };
 
   const startCamera = async () => {
@@ -188,33 +209,53 @@ export function QrScannerView() {
 
   const syncOfflineManifest = async () => {
     if (!firebaseUser) return;
-    const q = isAdmin
-      ? query(collection(db, 'tickets'))
-      : query(collection(db, 'tickets'), where('organizerId', '==', firebaseUser.uid));
-    const snap = await getDocs(q);
-    const list = snap.docs.map((d) => d.data() as TicketRecord);
-    setCachedTickets(list);
-    localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(list));
+    try {
+      const q = isAdmin
+        ? query(collection(db, 'tickets'))
+        : query(collection(db, 'tickets'), where('organizerId', '==', firebaseUser.uid));
+      const snap = await getDocs(q);
+      const list = snap.docs.map((d) => d.data() as TicketRecord);
+      setCachedTickets(list);
+      localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(list));
 
-    // Flush any queued offline check-ins
-    if (pendingQueue.length > 0 && navigator.onLine) {
-      for (const item of pendingQueue) {
-        await updateDoc(doc(db, 'tickets', item.ticketId), {
-          entryStatus: 'used',
-          scannedAt: item.scannedAt,
-          scannedBy: firebaseUser.uid,
-          updatedAt: new Date().toISOString(),
-        }).catch(() => {});
+      // Flush any queued offline check-ins
+      let syncedCount = 0;
+      let failedCount = 0;
+      if (pendingQueue.length > 0 && navigator.onLine) {
+        for (const item of pendingQueue) {
+          try {
+            await updateDoc(doc(db, 'tickets', item.ticketId), {
+              entryStatus: 'used',
+              scannedAt: item.scannedAt,
+              scannedBy: firebaseUser.uid,
+              updatedAt: new Date().toISOString(),
+            });
+            syncedCount++;
+          } catch {
+            failedCount++;
+          }
+        }
+        if (failedCount === 0) {
+          setPendingQueue([]);
+          localStorage.removeItem(OFFLINE_QUEUE_KEY);
+        }
       }
-      setPendingQueue([]);
-      localStorage.removeItem(OFFLINE_QUEUE_KEY);
-    }
 
-    setScanResult({
-      ok: true,
-      status: 'synced',
-      message: `Synchronized ${list.length} ticket records for offline gate verification.`,
-    });
+      setScanResult({
+        ok: failedCount === 0,
+        status: failedCount === 0 ? 'synced' : 'permission_denied',
+        message:
+          failedCount > 0
+            ? `Synced ${list.length} ticket(s), ${syncedCount} check-in(s) uploaded, ${failedCount} failed permission check (organizer/admin required).`
+            : `Synchronized ${list.length} ticket records for offline gate verification.`,
+      });
+    } catch (err) {
+      setScanResult({
+        ok: false,
+        status: 'permission_denied',
+        message: formatPermissionError(err, 'Failed to synchronize gate manifest.'),
+      });
+    }
   };
 
   if (!firebaseUser) {
@@ -322,23 +363,38 @@ export function QrScannerView() {
         </div>
 
         <div className="lg:col-span-6 space-y-5">
-          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-            <h2 className="font-display text-base font-bold text-[#09142B]">Verify QR Payload or Ticket ID</h2>
-            <textarea
-              rows={3}
-              value={manualPayload}
-              onChange={(e) => setManualPayload(e.target.value)}
-              placeholder='Paste QR JSON payload ({"v":1,"tid":...}) OR Ticket Number (e.g. GTP-...)'
-              className="w-full p-3 text-xs font-mono border border-slate-200 rounded-lg"
-            />
-            <button
-              type="button"
-              onClick={() => processQrString(manualPayload)}
-              className="w-full py-2.5 bg-[#09142B] text-white text-xs font-semibold rounded-lg hover:bg-slate-800 cursor-pointer"
-            >
-              Verify & Admit Holder
-            </button>
-          </div>
+          {(() => {
+            const payloadVal = validateRequiredText(manualPayload, 'QR payload or Ticket ID', 3, 2000);
+            return (
+              <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+                <h2 className="font-display text-base font-bold text-[#09142B]">
+                  Verify QR Payload or Ticket ID <RequiredMark />
+                </h2>
+                <div>
+                  <div className="relative">
+                    <textarea
+                      rows={3}
+                      required
+                      value={manualPayload}
+                      onChange={(e) => setManualPayload(e.target.value)}
+                      placeholder='Paste QR JSON payload ({"v":1,"tid":...}) OR Ticket Number (e.g. GTP-...)'
+                      className={getValidatedInputClass(payloadVal, 'w-full p-3 text-xs font-mono border rounded-lg focus:outline-none transition-colors')}
+                    />
+                    <FieldStatusIcon validation={payloadVal} multiline />
+                  </div>
+                  <FieldErrorText validation={payloadVal} />
+                </div>
+                <button
+                  type="button"
+                  disabled={!payloadVal.valid}
+                  onClick={() => processQrString(manualPayload)}
+                  className="w-full py-2.5 bg-[#09142B] text-white text-xs font-semibold rounded-lg hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  Verify & Admit Holder
+                </button>
+              </div>
+            );
+          })()}
 
           {scanResult && (
             <div

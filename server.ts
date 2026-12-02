@@ -11,6 +11,130 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = 3000;
+const BOOTSTRAP_ADMIN_EMAIL = 'www.mabsharsound@gmail.com';
+
+const firebaseAppletConfig = (() => {
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+    return JSON.parse(raw) as { projectId?: string; firestoreDatabaseId?: string };
+  } catch {
+    return {} as { projectId?: string; firestoreDatabaseId?: string };
+  }
+})();
+
+const FIREBASE_PROJECT_ID = firebaseAppletConfig.projectId || process.env.FIREBASE_PROJECT_ID || '';
+const FIRESTORE_DATABASE_ID = firebaseAppletConfig.firestoreDatabaseId || '(default)';
+
+let googleCertCache: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (googleCertCache && now < googleCertCache.expiresAt) {
+    return googleCertCache.certs;
+  }
+  const res = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Google Firebase public keys (${res.status})`);
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 300_000;
+  googleCertCache = { certs, expiresAt: now + ttlMs };
+  return certs;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  const padded = segment.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (segment.length % 4)) % 4);
+  return JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as T;
+}
+
+interface VerifiedFirebaseJwt {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseJwt> {
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error('Firebase projectId is not configured on the server.');
+  }
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed Firebase ID token.');
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  const payload = decodeBase64UrlJson<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    user_id?: string;
+    email?: string;
+    email_verified?: boolean;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+  }>(payloadB64);
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Invalid Firebase token algorithm or missing key ID.');
+  }
+
+  const certs = await getGooglePublicCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    throw new Error('Firebase token signing key not recognized.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = Buffer.from(sigB64.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (sigB64.length % 4)) % 4), 'base64');
+  if (!verifier.verify(certPem, sigBuf)) {
+    throw new Error('Firebase ID token cryptographic signature verification failed.');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Firebase ID token has expired. Please refresh your session.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 300) {
+    throw new Error('Firebase ID token issued-at timestamp is invalid.');
+  }
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error('Firebase ID token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error('Firebase ID token issuer mismatch.');
+  }
+  const uid = payload.sub || payload.user_id || '';
+  if (!uid || !/^[a-zA-Z0-9_\-]+$/.test(uid)) {
+    throw new Error('Firebase ID token missing valid user UID.');
+  }
+
+  return {
+    uid,
+    email: typeof payload.email === 'string' ? payload.email : '',
+    emailVerified: payload.email_verified === true,
+  };
+}
+
+async function fetchFirestoreDocWithToken(idToken: string, collectionName: string, docId: string) {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(FIREBASE_PROJECT_ID)}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Firestore check ${collectionName}/${docId} failed (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  return (await res.json()) as {
+    name?: string;
+    fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
+  };
+}
 
 // In-memory cryptographic fallback when TICKET_SIGNING_SECRET is not provided in environment
 const TICKET_SIGNING_SECRET =
@@ -95,6 +219,83 @@ const COUNTRY_PROVIDERS: Record<string, { name: string; providers: string[]; tax
 
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// Server-side Super Admin verification (cryptographic Firebase JWT + Firestore role & /admins lookup)
+app.post('/api/admin/verify-session', rateLimit(60, 60_000), async (req: Request, res: Response) => {
+  const authHeader = req.headers.authorization || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match || !match[1]) {
+    return res.status(401).json({
+      authorized: false,
+      error: 'MISSING_AUTH_TOKEN',
+      message: 'Authentication required: missing Firebase Bearer ID token.',
+    });
+  }
+
+  const idToken = match[1].trim();
+  try {
+    const verified = await verifyFirebaseIdToken(idToken);
+    if (!verified.emailVerified) {
+      return res.status(403).json({
+        authorized: false,
+        uid: verified.uid,
+        email: verified.email,
+        emailVerified: false,
+        error: 'EMAIL_NOT_VERIFIED',
+        message: 'Email verification required before Super Admin verification.',
+      });
+    }
+
+    const isBootstrapOwner = verified.email.trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+
+    const [userDoc, adminDoc] = await Promise.all([
+      fetchFirestoreDocWithToken(idToken, 'users', verified.uid).catch(() => null),
+      fetchFirestoreDocWithToken(idToken, 'admins', verified.uid).catch(() => null),
+    ]);
+
+    const role = userDoc?.fields?.role?.stringValue || 'none';
+    const status = userDoc?.fields?.status?.stringValue || 'missing';
+    const hasAdminDoc = Boolean(adminDoc);
+    const isActiveAdminRecord = status === 'active' && (role === 'super_admin' || hasAdminDoc);
+    const authorized = isBootstrapOwner || isActiveAdminRecord;
+
+    if (!authorized) {
+      return res.status(403).json({
+        authorized: false,
+        uid: verified.uid,
+        email: verified.email,
+        emailVerified: true,
+        role,
+        status,
+        hasAdminDoc,
+        isBootstrapOwner: false,
+        error: status === 'suspended' ? 'ACCOUNT_SUSPENDED' : 'NOT_SUPER_ADMIN',
+        message:
+          status === 'suspended'
+            ? 'This account is suspended and cannot access the Super Admin Console.'
+            : `Access denied for ${verified.email || verified.uid}: assigned role "${role}" does not hold Super Admin privileges.`,
+      });
+    }
+
+    return res.json({
+      authorized: true,
+      uid: verified.uid,
+      email: verified.email,
+      emailVerified: true,
+      role: isBootstrapOwner ? 'super_admin' : role,
+      status: isBootstrapOwner && status === 'missing' ? 'active' : status,
+      hasAdminDoc,
+      isBootstrapOwner,
+      verifiedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    return res.status(401).json({
+      authorized: false,
+      error: 'INVALID_FIREBASE_TOKEN',
+      message: err instanceof Error ? err.message : 'Firebase token verification failed.',
+    });
+  }
 });
 
 app.get('/api/payments/providers', (req: Request, res: Response) => {

@@ -17,7 +17,11 @@ import {
 import { useApp } from '../context/AppContext';
 import { buildDefaultRulesForEvent } from '../data/catalog';
 import { formatCurrencyValue, t } from '../i18n/translations';
-import { db, handleFirestoreError, OperationType, signInWithGooglePopup } from '../lib/firebase';
+import {
+  db,
+  formatPermissionError,
+  signInWithGooglePopup,
+} from '../lib/firebase';
 import {
   fetchUserDashboardData,
   requestBookingRefund,
@@ -25,7 +29,14 @@ import {
 } from '../services/firestoreService';
 import type { BookingRecord, NotificationRecord, TicketRecord } from '../types/models';
 import { downloadTicketPdf, generateQrDataUrl } from '../utils/pdfTicket';
+import { validateRequiredText } from '../utils/formValidation';
 import { EventRulesSection } from './EventRulesSection';
+import {
+  FieldErrorText,
+  FieldStatusIcon,
+  getValidatedInputClass,
+  RequiredMark,
+} from './ValidationIndicator';
 
 function QrPreview({ payload }: { payload: string }) {
   const [src, setSrc] = useState<string>('');
@@ -59,15 +70,19 @@ export function CustomerTicketsView() {
   const [refundReason, setRefundReason] = useState('');
   const [refundTarget, setRefundTarget] = useState<BookingRecord | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
+  const [errorMessage, setErrorMessage] = useState('');
 
   const loadData = async () => {
     if (!firebaseUser) return;
     setLoading(true);
+    setErrorMessage('');
     try {
       const data = await fetchUserDashboardData(firebaseUser.uid);
       setTickets(data.tickets);
       setBookings(data.bookings);
       setNotifications(data.notifications);
+    } catch (err) {
+      setErrorMessage(formatPermissionError(err, 'Could not load your tickets and bookings.'));
     } finally {
       setLoading(false);
     }
@@ -98,19 +113,26 @@ export function CustomerTicketsView() {
 
   const handleRequestRefund = async () => {
     if (!refundTarget || refundReason.trim().length < 5) return;
-    await requestBookingRefund(refundTarget, refundReason.trim());
-    setStatusMessage(`Refund request submitted for booking ${refundTarget.id}.`);
-    setRefundTarget(null);
-    setRefundReason('');
-    await loadData();
+    setErrorMessage('');
+    setStatusMessage('');
+    try {
+      await requestBookingRefund(refundTarget, refundReason.trim());
+      setStatusMessage(`Refund request submitted for booking ${refundTarget.id}.`);
+      setRefundTarget(null);
+      setRefundReason('');
+      await loadData();
+    } catch (err) {
+      setErrorMessage(formatPermissionError(err, 'Unable to submit refund request.'));
+    }
   };
 
   const markNotificationRead = async (id: string) => {
+    setErrorMessage('');
     try {
       await updateDoc(doc(db, 'notifications', id), { read: true });
       setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${id}`);
+      setErrorMessage(formatPermissionError(err, 'Could not mark notification as read.'));
     }
   };
 
@@ -158,6 +180,12 @@ export function CustomerTicketsView() {
           </button>
         </div>
       </div>
+
+      {errorMessage && (
+        <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 font-medium">
+          {errorMessage}
+        </div>
+      )}
 
       {statusMessage && (
         <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
@@ -244,10 +272,16 @@ export function CustomerTicketsView() {
                         <button
                           type="button"
                           onClick={async () => {
-                            const targetEmail = firebaseUser.email || 'user@globalticketpro.com';
-                            await sendTicketEmailReceiptRecord(tkt, targetEmail);
-                            setStatusMessage(`Email copy dispatched to ${targetEmail} for ${tkt.ticketNumber}.`);
-                            await loadData();
+                            setErrorMessage('');
+                            setStatusMessage('');
+                            try {
+                              const targetEmail = firebaseUser.email || 'user@globalticketpro.com';
+                              await sendTicketEmailReceiptRecord(tkt, targetEmail);
+                              setStatusMessage(`Email copy dispatched to ${targetEmail} for ${tkt.ticketNumber}.`);
+                              await loadData();
+                            } catch (err) {
+                              setErrorMessage(formatPermissionError(err, 'Unable to send email copy.'));
+                            }
                           }}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
                         >
@@ -394,42 +428,59 @@ export function CustomerTicketsView() {
         </div>
       )}
 
-      {refundTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
-            <h3 className="font-display text-lg font-bold text-[#09142B]">Request Refund</h3>
-            <p className="text-xs text-slate-600">
-              Booking <span className="font-mono font-semibold">{refundTarget.id}</span> · Amount:{' '}
-              <span className="font-mono font-semibold">
-                {formatCurrencyValue(refundTarget.totalAmount, selectedCurrency, currencies)}
-              </span>
-            </p>
-            <textarea
-              rows={3}
-              value={refundReason}
-              onChange={(e) => setRefundReason(e.target.value)}
-              placeholder="Explain your refund reason (minimum 5 characters)..."
-              className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-[#2563EB]"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRefundTarget(null)}
-                className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleRequestRefund}
-                className="px-4 py-2 text-xs font-semibold bg-[#2563EB] text-white rounded-lg cursor-pointer"
-              >
-                Submit Request
-              </button>
+      {refundTarget && (() => {
+        const refundReasonVal = validateRequiredText(refundReason, 'Refund reason', 5, 500);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
+              <h3 className="font-display text-lg font-bold text-[#09142B]">Request Refund</h3>
+              <p className="text-xs text-slate-600">
+                Booking <span className="font-mono font-semibold">{refundTarget.id}</span> · Amount:{' '}
+                <span className="font-mono font-semibold">
+                  {formatCurrencyValue(refundTarget.totalAmount, selectedCurrency, currencies)}
+                </span>
+              </p>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Refund Reason <RequiredMark />
+                </label>
+                <div className="relative">
+                  <textarea
+                    rows={3}
+                    required
+                    value={refundReason}
+                    onChange={(e) => setRefundReason(e.target.value)}
+                    placeholder="Explain your refund reason (minimum 5 characters)..."
+                    className={getValidatedInputClass(refundReasonVal, 'w-full p-3 text-sm border rounded-lg focus:outline-none transition-colors')}
+                  />
+                  <FieldStatusIcon validation={refundReasonVal} multiline />
+                </div>
+                <FieldErrorText validation={refundReasonVal} />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRefundTarget(null);
+                    setRefundReason('');
+                  }}
+                  className="px-4 py-2 text-xs font-medium border border-slate-200 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!refundReasonVal.valid}
+                  onClick={handleRequestRefund}
+                  className="px-4 py-2 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white rounded-lg cursor-pointer"
+                >
+                  Submit Request
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
