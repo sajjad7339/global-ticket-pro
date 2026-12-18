@@ -1,0 +1,348 @@
+name: Backend Docker Production Readiness CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-docker-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-readiness:
+    name: Docker Build & Firebase Emulator Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 for Firebase Emulators
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install root dependencies with npm ci and run static & unit checks
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint
+          npx eslint .
+          npx tsx --test \
+            tests/dockerReadiness.test.mjs \
+            tests/matchScore.test.mjs \
+            tests/teamSlotStatus.test.mjs \
+            tests/tournamentBackendDomain.test.mjs \
+            tests/tournamentBracket.test.mjs \
+            tests/tournamentFrontendMigration.test.mjs \
+            tests/tournamentStandings.test.mjs
+          npm run build
+
+      - name: Build production backend Docker image
+        run: docker build -f backend/Dockerfile -t global-ticket-pro-backend:ci .
+
+      - name: Verify non-root user, dependency isolation, and zero secrets in image
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking non-root container user..."
+          docker run --rm --entrypoint sh global-ticket-pro-backend:ci -c '
+            uid="$(id -u)"
+            user="$(id -un)"
+            echo "Container user=${user} uid=${uid}"
+            test "${uid}" != "0"
+            test "${user}" = "node"
+          '
+
+          echo "Checking runtime dependencies, absent frontend/dev deps, and sanitized Firebase config..."
+          docker run --rm --entrypoint node global-ticket-pro-backend:ci -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const assert = require("node:assert/strict");
+
+            // 1. Verify runtime dependencies are present and frontend/dev deps are absent
+            assert.equal(fs.existsSync("/app/node_modules/express"), true, "Missing express");
+            assert.equal(fs.existsSync("/app/node_modules/firebase-admin"), true, "Missing firebase-admin");
+            for (const forbidden of [
+              "react",
+              "react-dom",
+              "vite",
+              "@google/genai",
+              "jspdf",
+              "jsqr",
+              "lucide-react",
+              "motion",
+              "qrcode",
+              "tailwindcss",
+              "@tailwindcss/vite",
+              "eslint",
+              "typescript",
+              "tsx",
+              "esbuild",
+              "dotenv",
+              "@firebase/rules-unit-testing",
+            ]) {
+              assert.equal(
+                fs.existsSync(path.join("/app/node_modules", forbidden)),
+                false,
+                `Unexpected frontend/dev dependency inside runtime image: ${forbidden}`
+              );
+            }
+
+            // 2. Verify sanitized Firebase config contains only non-secret projectId and firestoreDatabaseId
+            const cfg = JSON.parse(fs.readFileSync("/app/firebase-applet-config.json", "utf8"));
+            assert.deepEqual(Object.keys(cfg).sort(), ["firestoreDatabaseId", "projectId"]);
+            assert.equal(cfg.projectId, "reference-cipher-6g33w");
+            assert.equal(cfg.firestoreDatabaseId, "ai-studio-d3f22a71-e4b6-44f3-a25e-5618c3bf83b5");
+            assert.equal("apiKey" in cfg, false);
+            assert.equal("oAuthClientId" in cfg, false);
+            assert.equal("appId" in cfg, false);
+
+            // 3. Verify no secret files or embedded API keys exist in /app
+            const appEntries = fs.readdirSync("/app");
+            for (const entry of appEntries) {
+              assert.equal(
+                /^\.env|service[-_]?account|adminsdk|credentials|\.(pem|key|p12)$/i.test(entry),
+                false,
+                `Forbidden credential file in /app: ${entry}`
+              );
+            }
+            const bundle = fs.readFileSync("/app/dist-backend/index.mjs", "utf8");
+            assert.equal(bundle.includes("AIzaSy"), false, "Embedded API key string found in bundle");
+            console.log("Image security & dependency isolation checks passed.");
+          '
+
+      - name: Run container against Firebase Auth and Firestore Emulators and test health + SIGTERM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "${RUNNER_TEMP}/docker-smoke.mjs"
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { deleteApp, initializeApp } from 'firebase-admin/app';
+          import { getAuth } from 'firebase-admin/auth';
+          import { getFirestore } from 'firebase-admin/firestore';
+
+          const PROJECT_ID = 'reference-cipher-6g33w';
+          const NAMED_DB_ID = 'ai-studio-d3f22a71-e4b6-44f3-a25e-5618c3bf83b5';
+          const CONTAINER_NAME = 'gtp-backend-ci';
+
+          const fsEmulator = process.env.FIRESTORE_EMULATOR_HOST;
+          const authEmulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+          assert.ok(fsEmulator && fsEmulator.endsWith(':8080'), `Expected FIRESTORE_EMULATOR_HOST on port 8080, got ${fsEmulator}`);
+          assert.ok(authEmulator && authEmulator.endsWith(':9099'), `Expected FIREBASE_AUTH_EMULATOR_HOST on port 9099, got ${authEmulator}`);
+
+          const runDocker = (args, opts = {}) =>
+            execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe', ...opts }).trim();
+
+          let adminApp = null;
+          try {
+            // Ensure no stale container exists before starting
+            try {
+              runDocker(['rm', '-f', CONTAINER_NAME]);
+            } catch {
+              // Ignore if absent
+            }
+
+            const BACKEND_URL = 'http://127.0.0.1:8081';
+            console.log('Firebase Emulators:', { fsEmulator, authEmulator, backendUrl: BACKEND_URL });
+
+            runDocker([
+              'run',
+              '-d',
+              '--name',
+              CONTAINER_NAME,
+              '--network=host',
+              '-e',
+              'PORT=8081',
+              '-e',
+              'NODE_ENV=production',
+              '-e',
+              `FIRESTORE_EMULATOR_HOST=${fsEmulator}`,
+              '-e',
+              `FIREBASE_AUTH_EMULATOR_HOST=${authEmulator}`,
+              'global-ticket-pro-backend:ci',
+            ]);
+
+            // 1. Poll /health for HTTP 200 and verify named DB + emulator mode
+            let healthData = null;
+            for (let attempt = 0; attempt < 40; attempt += 1) {
+              try {
+                const res = await fetch(`${BACKEND_URL}/health`);
+                if (res.status === 200) {
+                  healthData = await res.json();
+                  break;
+                }
+              } catch {
+                // Container still booting
+              }
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+
+            assert.ok(healthData, 'Container /health did not return HTTP 200 within 40s');
+            assert.equal(healthData.status, 'ok');
+            assert.equal(healthData.projectId, PROJECT_ID);
+            assert.equal(healthData.firestoreDatabaseId, NAMED_DB_ID);
+            assert.equal(healthData.emulatorMode, true);
+            assert.equal(healthData.authEmulatorMode, true);
+            console.log('Verified /health payload:', healthData);
+
+            // 2. Verify unauthenticated request is rejected (401)
+            const unauthRes = await fetch(`${BACKEND_URL}/api/tournaments/matches`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ eventId: 'evt_ci_smoke' }),
+            });
+            assert.equal(unauthRes.status, 401);
+
+            // 3. Verify container authenticates via Auth Emulator & persists on Named DB in Firestore Emulator
+            adminApp = initializeApp({ projectId: PROJECT_ID }, 'ci-smoke-seed');
+            const adminAuth = getAuth(adminApp);
+            const namedDb = getFirestore(adminApp, NAMED_DB_ID);
+            const nowIso = '2026-12-17T02:00:00.000Z';
+            const orgUid = 'org_ci_smoke';
+            const eventId = 'evt_ci_smoke';
+
+            await Promise.all([
+              namedDb.collection('users').doc(orgUid).set({
+                uid: orgUid,
+                fullName: 'CI Smoke Organizer',
+                email: 'ci-org@example.com',
+                role: 'organizer',
+                status: 'active',
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+              namedDb.collection('organizers').doc(orgUid).set({
+                id: orgUid,
+                userId: orgUid,
+                organizationName: 'CI Cricket Board',
+                approvalStatus: 'approved',
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+              namedDb.collection('events').doc(eventId).set({
+                id: eventId,
+                organizerId: orgUid,
+                organizerName: 'CI Cricket Board',
+                title: 'CI Smoke Cup',
+                categoryGroup: 'SPORTS',
+                category: 'Cricket',
+                eventFormat: 'tournament',
+                status: 'published',
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              }),
+            ]);
+
+            await adminAuth.createUser({
+              uid: orgUid,
+              email: 'ci-org@example.com',
+              emailVerified: true,
+              displayName: 'CI Smoke Organizer',
+            });
+            const customToken = await adminAuth.createCustomToken(orgUid);
+            const signInRes = await fetch(
+              `http://${authEmulator}/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=fake-emulator-key`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: customToken, returnSecureToken: true }),
+              }
+            );
+            assert.equal(signInRes.status, 200);
+            const { idToken } = await signInRes.json();
+
+            const createRes = await fetch(`${BACKEND_URL}/api/tournaments/matches`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                eventId,
+                roundName: 'Group Stage',
+                matchNumber: 1,
+                teamAName: 'Smoke Lions',
+                teamBName: 'Smoke Falcons',
+                matchDate: '2027-06-01',
+                matchTime: '15:00',
+                venue: 'CI Ground',
+                status: 'scheduled',
+              }),
+            });
+            assert.equal(createRes.status, 201);
+            const createdMatch = await createRes.json();
+            const persisted = await namedDb.collection('tournament_matches').doc(createdMatch.id).get();
+            assert.equal(persisted.exists, true);
+
+            const delRes = await fetch(
+              `${BACKEND_URL}/api/tournaments/matches/${createdMatch.id}?eventId=${eventId}`,
+              {
+                method: 'DELETE',
+                headers: { Authorization: `Bearer ${idToken}` },
+              }
+            );
+            assert.equal(delRes.status, 200);
+
+            // 4. Wait for Docker HEALTHCHECK to reach healthy status
+            let healthStatus = 'unknown';
+            for (let attempt = 0; attempt < 45; attempt += 1) {
+              healthStatus = runDocker(['inspect', '--format={{.State.Health.Status}}', CONTAINER_NAME]);
+              if (healthStatus === 'healthy') break;
+              assert.notEqual(
+                healthStatus,
+                'unhealthy',
+                `Container became unhealthy:\n${runDocker(['inspect', '--format={{json .State.Health}}', CONTAINER_NAME])}`
+              );
+              await new Promise((r) => setTimeout(r, 2000));
+            }
+            assert.equal(healthStatus, 'healthy', `Expected Docker HEALTHCHECK healthy, got ${healthStatus}`);
+            console.log('Docker HEALTHCHECK status:', healthStatus);
+
+            // 5. Verify graceful SIGTERM shutdown exits cleanly with code 0
+            runDocker(['kill', '--signal=SIGTERM', CONTAINER_NAME]);
+            const waitExit = execFileSync('docker', ['wait', CONTAINER_NAME], {
+              encoding: 'utf8',
+              timeout: 10_000,
+              stdio: 'pipe',
+            }).trim();
+            assert.equal(waitExit, '0', `Expected graceful SIGTERM exit code 0, got ${waitExit}`);
+            console.log('Container logs:\n' + runDocker(['logs', CONTAINER_NAME]));
+          } catch (err) {
+            try {
+              console.error('Container logs on failure:\n' + runDocker(['logs', CONTAINER_NAME]));
+            } catch {
+              // Container may not have started
+            }
+            throw err;
+          } finally {
+            if (adminApp) {
+              await deleteApp(adminApp).catch(() => {});
+            }
+            try {
+              execFileSync('docker', ['rm', '-f', CONTAINER_NAME], { stdio: 'ignore' });
+            } catch {
+              // Ignore cleanup errors
+            }
+          }
+          EOF
+
+          npx -y firebase-tools emulators:exec --only firestore,auth --project reference-cipher-6g33w \
+            "node \"${RUNNER_TEMP}/docker-smoke.mjs\""
+
+      - name: Ensure CI Docker container cleanup
+        if: always()
+        run: docker rm -f gtp-backend-ci >/dev/null 2>&1 || true

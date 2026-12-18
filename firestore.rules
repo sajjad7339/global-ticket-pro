@@ -26,11 +26,14 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
     }
 
     function isBootstrapAdmin() {
       return isVerified() &&
+        ('email' in request.auth.token) &&
         request.auth.token.email is string &&
         request.auth.token.email.lower() == 'www.mabsharsound@gmail.com';
     }
@@ -44,11 +47,11 @@ service cloud.firestore {
     }
 
     function isNotSuspended() {
-      return isBootstrapAdmin() || !userExists() || userData().status != 'suspended';
+      return isBootstrapAdmin() || (!userExists() ? true : userData().status != 'suspended');
     }
 
     function isAccountActivated() {
-      return isBootstrapAdmin() || !userExists() || userData().status == 'active';
+      return isBootstrapAdmin() || (!userExists() ? true : userData().status == 'active');
     }
 
     function organizerExists() {
@@ -61,19 +64,21 @@ service cloud.firestore {
 
     function isApprovedOrganizer() {
       return isBootstrapAdmin() || (
-        userExists() &&
-        userData().status == 'active' &&
-        userData().role in ['organizer', 'super_admin'] &&
-        organizerExists() &&
-        organizerData().approvalStatus == 'approved'
+        userExists()
+          ? (userData().status == 'active' &&
+             userData().role in ['organizer', 'super_admin'] &&
+             (organizerExists() ? organizerData().approvalStatus == 'approved' : false))
+          : false
       );
     }
 
     function isAdmin() {
       return isVerified() && (
-        isBootstrapAdmin() ||
-        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (!userExists() || userData().status == 'active')) ||
-        (userExists() && userData().role == 'super_admin' && userData().status == 'active')
+        (('email' in request.auth.token) &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'www.mabsharsound@gmail.com') ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (!userExists() ? true : userData().status == 'active')) ||
+        (userExists() ? (userData().role == 'super_admin' && userData().status == 'active') : false)
       );
     }
 
@@ -174,48 +179,246 @@ service cloud.firestore {
         && isStr(d.updatedAt, 10, 64);
     }
 
-    function isValidEvent(d) {
-      return d.keys().hasAll(['id', 'organizerId', 'organizerName', 'title', 'categoryGroup', 'category', 'description', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'soldQuantity', 'status', 'refundPolicy', 'createdAt', 'updatedAt'])
-        && d.keys().hasOnly(['id', 'organizerId', 'organizerName', 'title', 'shortDescription', 'categoryGroup', 'category', 'description', 'posterUrl', 'galleryUrls', 'participatingTeams', 'highlights', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'doorsOpenTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'soldQuantity', 'status', 'featured', 'trending', 'refundPolicy', 'minimumAge', 'ageRestrictionNote', 'contactEmail', 'contactPhone', 'contactWebsite', 'taxRatePct', 'licenseCode', 'ratingAvg', 'reviewCount', 'createdAt', 'updatedAt'])
+    function isValidTournamentTeam(d) {
+      return d.keys().hasAll(['id', 'userId', 'eventId', 'organizerId', 'teamName', 'teamKey', 'captainName', 'captainTag', 'contactEmail', 'contactPhone', 'division', 'country', 'players', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'eventId', 'organizerId', 'teamName', 'teamKey', 'captainName', 'captainTag', 'contactEmail', 'contactPhone', 'division', 'country', 'players', 'notes', 'status', 'matchSlot', 'reviewNote', 'createdAt', 'updatedAt'])
         && isValidId(d.id)
+        && isValidId(d.userId)
+        && isValidId(d.eventId)
         && isValidId(d.organizerId)
-        && isStr(d.organizerName, 1, 140)
-        && isStr(d.title, 3, 160)
-        && (!('shortDescription' in d) || isStr(d.shortDescription, 0, 320))
-        && d.categoryGroup in ['SPORTS', 'GAMING', 'OTHER']
-        && isStr(d.category, 2, 64)
-        && isStr(d.description, 10, 4000)
-        && (!('posterUrl' in d) || isStr(d.posterUrl, 0, 1000))
-        && (!('galleryUrls' in d) || (d.galleryUrls is list && d.galleryUrls.size() <= 8 && (d.galleryUrls.size() == 0 || d.galleryUrls[0] is string)))
-        && (!('participatingTeams' in d) || (d.participatingTeams is list && d.participatingTeams.size() <= 24 && (d.participatingTeams.size() == 0 || d.participatingTeams[0] is string)))
-        && (!('highlights' in d) || (d.highlights is list && d.highlights.size() <= 16 && (d.highlights.size() == 0 || d.highlights[0] is string)))
+        && isStr(d.teamName, 2, 80)
+        && isStr(d.teamKey, 2, 80) && d.teamKey.matches('^[a-z0-9_\\-]+$')
+        && isStr(d.captainName, 2, 120)
+        && isStr(d.captainTag, 2, 64)
+        && isStr(d.contactEmail, 3, 200)
+        && isStr(d.contactPhone, 7, 32)
+        && isStr(d.division, 2, 60)
         && isStr(d.country, 2, 80)
-        && isStr(d.city, 2, 80)
-        && isStr(d.venue, 2, 160)
-        && isStr(d.eventDate, 4, 32)
-        && isStr(d.eventTime, 2, 16)
-        && (!('doorsOpenTime' in d) || isStr(d.doorsOpenTime, 0, 32))
-        && isStr(d.saleStartDate, 4, 32)
-        && isStr(d.saleEndDate, 4, 32)
-        && isStr(d.baseCurrency, 3, 6)
-        && d.basePrice is number && d.basePrice >= 0
-        && d.totalQuantity is number && d.totalQuantity >= 1 && d.totalQuantity <= 1000000
-        && d.soldQuantity is number && d.soldQuantity >= 0 && d.soldQuantity <= d.totalQuantity
-        && d.status in ['draft', 'published', 'paused', 'cancelled', 'completed', 'rejected']
-        && (!('featured' in d) || d.featured is bool)
-        && (!('trending' in d) || d.trending is bool)
-        && d.refundPolicy in ['flexible', 'moderate', 'strict', 'no_refund']
-        && (!('minimumAge' in d) || (d.minimumAge is number && d.minimumAge >= 0 && d.minimumAge <= 99))
-        && (!('ageRestrictionNote' in d) || isStr(d.ageRestrictionNote, 0, 200))
-        && (!('contactEmail' in d) || isStr(d.contactEmail, 0, 200))
-        && (!('contactPhone' in d) || isStr(d.contactPhone, 0, 40))
-        && (!('contactWebsite' in d) || isStr(d.contactWebsite, 0, 300))
-        && (!('taxRatePct' in d) || (d.taxRatePct is number && d.taxRatePct >= 0 && d.taxRatePct <= 50))
-        && (!('licenseCode' in d) || isStr(d.licenseCode, 0, 64))
-        && (!('ratingAvg' in d) || (d.ratingAvg is number && d.ratingAvg >= 0 && d.ratingAvg <= 5))
-        && (!('reviewCount' in d) || (d.reviewCount is number && d.reviewCount >= 0))
+        && d.players is list && d.players.size() >= 1 && d.players.size() <= 25 && d.players[0] is string
+        && (!('notes' in d) || isStr(d.notes, 0, 300))
+        && d.status in ['pending', 'approved', 'rejected', 'checked_in']
+        && (!('matchSlot' in d) || isStr(d.matchSlot, 0, 120))
+        && (!('reviewNote' in d) || isStr(d.reviewNote, 0, 240))
         && isStr(d.createdAt, 10, 64)
         && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidTournamentMatch(d) {
+      return d.keys().hasAll(['id', 'eventId', 'organizerId', 'roundName', 'matchNumber', 'teamAId', 'teamAName', 'teamBId', 'teamBName', 'matchDate', 'matchTime', 'venue', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'eventId', 'organizerId', 'roundName', 'matchNumber', 'teamAId', 'teamAName', 'teamBId', 'teamBName', 'matchDate', 'matchTime', 'venue', 'status', 'scoreSummary', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isStr(d.roundName, 2, 64)
+        && d.matchNumber is number && d.matchNumber >= 1 && d.matchNumber <= 500
+        && isStr(d.teamAId, 1, 128) && isStr(d.teamAName, 2, 80)
+        && isStr(d.teamBId, 1, 128) && isStr(d.teamBName, 2, 80)
+        && d.teamAName.lower() != d.teamBName.lower()
+        && d.matchDate is string && d.matchDate.size() == 10 && d.matchDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && d.matchTime is string && d.matchTime.size() == 5 && d.matchTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')
+        && isStr(d.venue, 2, 160)
+        && d.status in ['scheduled', 'live', 'completed', 'postponed', 'cancelled']
+        && (!('scoreSummary' in d) || isStr(d.scoreSummary, 0, 120))
+        && (!('notes' in d) || isStr(d.notes, 0, 300))
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isPublishedTournamentEvent(eventId, organizerId) {
+      let ev = get(/databases/$(database)/documents/events/$(eventId));
+      return ev != null
+        && ev.data.status == 'published'
+        && ev.data.organizerId == organizerId
+        && (ev.data.get('eventFormat', 'standard') == 'tournament' || (!('eventFormat' in ev.data) && ev.data.categoryGroup in ['SPORTS', 'GAMING']));
+    }
+
+    function isTournamentEventOwnerOrAdmin(eventId, organizerId) {
+      let ev = get(/databases/$(database)/documents/events/$(eventId));
+      return ev != null
+        && ev.data.organizerId == organizerId
+        && (ev.data.get('eventFormat', 'standard') == 'tournament' || (!('eventFormat' in ev.data) && ev.data.categoryGroup in ['SPORTS', 'GAMING']))
+        && (isAdmin() || (isApprovedOrganizer() && ev.data.organizerId == request.auth.uid));
+    }
+
+    function isValidTournamentMeta(m) {
+      let tn = m.get('tournamentName', '');
+      let gs = m.get('gameOrSport', '');
+      let rd = m.get('registrationDeadline', '');
+      let ms = m.get('matchSchedule', '');
+      let trs = m.get('tournamentRulesSummary', '');
+      let pp = m.get('prizePool', '');
+      let efn = m.get('entryFeeNote', '');
+      return m.keys().hasOnly(['tournamentName', 'gameOrSport', 'registrationDeadline', 'matchSchedule', 'tournamentRulesSummary', 'prizePool', 'entryFeeNote'])
+        && tn is string && tn.size() <= 160
+        && gs is string && gs.size() <= 80
+        && rd is string && rd.size() <= 40
+        && ms is string && ms.size() <= 1000
+        && trs is string && trs.size() <= 1500
+        && pp is string && pp.size() <= 120
+        && efn is string && efn.size() <= 200;
+    }
+
+    function isValidFestivalMeta(m) {
+      let fn = m.get('festivalName', '');
+      let ft = m.get('festivalType', '');
+      let perf = m.get('performers', []);
+      let ss = m.get('scheduleSummary', '');
+      return m.keys().hasOnly(['festivalName', 'festivalType', 'performers', 'scheduleSummary'])
+        && fn is string && fn.size() <= 160
+        && ft is string && ft.size() <= 80
+        && perf is list && perf.size() <= 30 && (perf == [] || perf[0] is string)
+        && ss is string && ss.size() <= 1000;
+    }
+
+    function isValidEventPart1(d) {
+      let minAge = d.get('minimumAge', 0);
+      let taxPct = d.get('taxRatePct', 0);
+      let rAvg = d.get('ratingAvg', 0);
+      let rc = d.get('reviewCount', 0);
+      let shortDesc = d.get('shortDescription', '');
+      let poster = d.get('posterUrl', '');
+      let doors = d.get('doorsOpenTime', '');
+      let ageNote = d.get('ageRestrictionNote', '');
+      let cEmail = d.get('contactEmail', '');
+      let cPhone = d.get('contactPhone', '');
+      return d.keys().hasOnly(['id', 'organizerId', 'organizerName', 'title', 'shortDescription', 'categoryGroup', 'category', 'eventFormat', 'tournamentMeta', 'festivalMeta', 'description', 'posterUrl', 'galleryUrls', 'participatingTeams', 'highlights', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'doorsOpenTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'soldQuantity', 'status', 'featured', 'trending', 'refundPolicy', 'minimumAge', 'ageRestrictionNote', 'contactEmail', 'contactPhone', 'contactWebsite', 'taxRatePct', 'licenseCode', 'ratingAvg', 'reviewCount', 'createdAt', 'updatedAt'])
+        && d.id.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && d.organizerId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && d.organizerName is string && d.organizerName != '' && d.organizerName.size() <= 140
+        && d.title is string && d.title.size() >= 3 && d.title.size() <= 160
+        && d.categoryGroup in ['SPORTS', 'GAMING', 'MUSIC_FESTIVALS', 'CULTURAL_RELIGIOUS', 'FOOD_LIFESTYLE', 'ENTERTAINMENT', 'BUSINESS_EDUCATION', 'OTHER']
+        && d.category is string && d.category.size() >= 2 && d.category.size() <= 64
+        && d.description is string && d.description.size() >= 10 && d.description.size() <= 4000
+        && d.country is string && d.country.size() >= 2 && d.country.size() <= 80
+        && d.city is string && d.city.size() >= 2 && d.city.size() <= 80
+        && d.venue is string && d.venue.size() >= 2 && d.venue.size() <= 160
+        && d.status in ['draft', 'published', 'paused', 'cancelled', 'completed', 'rejected']
+        && d.refundPolicy in ['flexible', 'moderate', 'strict', 'no_refund']
+        && minAge >= 0 && minAge <= 99
+        && taxPct >= 0 && taxPct <= 50
+        && rAvg >= 0 && rAvg <= 5
+        && rc >= 0
+        && shortDesc is string && shortDesc.size() <= 320
+        && poster is string && poster.size() <= 1000
+        && doors is string && doors.size() <= 32
+        && ageNote is string && ageNote.size() <= 200
+        && cEmail is string && cEmail.size() <= 200
+        && cPhone is string && cPhone.size() <= 40;
+    }
+
+    function isEventNonBootCreate(inc, uid) {
+      let ud = get(/databases/$(database)/documents/users/$(uid));
+      let u = ud.data;
+      let od = get(/databases/$(database)/documents/organizers/$(uid));
+      return ud != null
+        ? (u.status == 'active' && (
+            u.role == 'super_admin'
+            || (u.role == 'organizer' && inc.organizerId == uid && inc.soldQuantity == 0 && od != null && od.data.approvalStatus == 'approved')
+            || exists(/databases/$(database)/documents/admins/$(uid))
+          ))
+        : exists(/databases/$(database)/documents/admins/$(uid));
+    }
+
+    function isEventNonBootUpdate(inc, ext, uid) {
+      let ud = get(/databases/$(database)/documents/users/$(uid));
+      let u = ud.data;
+      let od = get(/databases/$(database)/documents/organizers/$(uid));
+      let ak = inc.diff(ext).affectedKeys();
+      return ud != null
+        ? (u.status == 'active' && (
+            u.role == 'super_admin'
+            || (u.role == 'organizer' && ext.organizerId == uid && od != null && od.data.approvalStatus == 'approved' && !ak.hasAny(['organizerName', 'soldQuantity', 'featured', 'trending', 'ratingAvg', 'reviewCount']))
+            || exists(/databases/$(database)/documents/admins/$(uid))
+            || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
+            || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])
+          ))
+        : (exists(/databases/$(database)/documents/admins/$(uid))
+           || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
+           || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt']));
+    }
+
+    function isValidEventCreate(eventId, tok) {
+      let inc = request.resource.data;
+      let em = tok.get('email', '');
+      let cWeb = inc.get('contactWebsite', '');
+      let lic = inc.get('licenseCode', '');
+      let g = inc.get('galleryUrls', []);
+      let teams = inc.get('participatingTeams', []);
+      let hi = inc.get('highlights', []);
+      let tq = inc.totalQuantity;
+      let sq = inc.soldQuantity;
+      return tok.email_verified == true
+        && eventId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && isValidEventPart1(inc)
+        && inc.createdAt is string && inc.createdAt.size() >= 10 && inc.createdAt.size() <= 64
+        && inc.updatedAt is string && inc.updatedAt.size() >= 10 && inc.updatedAt.size() <= 64
+        && inc.eventDate is string && inc.eventDate.size() >= 4 && inc.eventDate.size() <= 32
+        && inc.eventTime is string && inc.eventTime.size() >= 2 && inc.eventTime.size() <= 16
+        && inc.saleStartDate is string && inc.saleStartDate.size() >= 4 && inc.saleStartDate.size() <= 32
+        && inc.saleEndDate is string && inc.saleEndDate.size() >= 4 && inc.saleEndDate.size() <= 32
+        && inc.baseCurrency is string && inc.baseCurrency.size() in [3, 4, 5, 6]
+        && inc.basePrice >= 0
+        && tq >= 1 && tq <= 1000000
+        && sq >= 0 && sq <= tq
+        && cWeb is string && cWeb.size() <= 300
+        && lic is string && lic.size() <= 64
+        && inc.get('eventFormat', 'standard') in ['standard', 'tournament', 'festival']
+        && ('tournamentMeta' in inc
+          ? (!('festivalMeta' in inc) && isValidTournamentMeta(inc.tournamentMeta))
+          : (!('festivalMeta' in inc) || isValidFestivalMeta(inc.festivalMeta)))
+        && g is list && g.size() <= 8 && (g == [] || g[0] is string)
+        && teams is list && teams.size() <= 24 && (teams == [] || teams[0] is string)
+        && hi is list && hi.size() <= 16 && (hi == [] || hi[0] is string)
+        && inc.get('featured', false) is bool
+        && inc.get('trending', false) is bool
+        && (
+          (em is string && em.lower() == 'www.mabsharsound@gmail.com')
+          || isEventNonBootCreate(inc, request.auth.uid)
+        );
+    }
+
+    function isValidEventUpdate(eventId, tok) {
+      let inc = request.resource.data;
+      let ext = resource.data;
+      let em = tok.get('email', '');
+      let cWeb = inc.get('contactWebsite', '');
+      let lic = inc.get('licenseCode', '');
+      let g = inc.get('galleryUrls', []);
+      let teams = inc.get('participatingTeams', []);
+      let hi = inc.get('highlights', []);
+      let tq = inc.totalQuantity;
+      let sq = inc.soldQuantity;
+      return tok.email_verified == true
+        && eventId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && isValidEventPart1(inc)
+        && inc.createdAt is string && inc.createdAt.size() >= 10 && inc.createdAt.size() <= 64
+        && inc.updatedAt is string && inc.updatedAt.size() >= 10 && inc.updatedAt.size() <= 64
+        && inc.eventDate is string && inc.eventDate.size() >= 4 && inc.eventDate.size() <= 32
+        && inc.eventTime is string && inc.eventTime.size() >= 2 && inc.eventTime.size() <= 16
+        && inc.saleStartDate is string && inc.saleStartDate.size() >= 4 && inc.saleStartDate.size() <= 32
+        && inc.saleEndDate is string && inc.saleEndDate.size() >= 4 && inc.saleEndDate.size() <= 32
+        && inc.baseCurrency is string && inc.baseCurrency.size() in [3, 4, 5, 6]
+        && inc.basePrice >= 0
+        && tq >= 1 && tq <= 1000000
+        && sq >= 0 && sq <= tq
+        && cWeb is string && cWeb.size() <= 300
+        && lic is string && lic.size() <= 64
+        && inc.get('eventFormat', 'standard') in ['standard', 'tournament', 'festival']
+        && ('tournamentMeta' in inc
+          ? (!('festivalMeta' in inc) && isValidTournamentMeta(inc.tournamentMeta))
+          : (!('festivalMeta' in inc) || isValidFestivalMeta(inc.festivalMeta)))
+        && g is list && g.size() <= 8 && (g == [] || g[0] is string)
+        && teams is list && teams.size() <= 24 && (teams == [] || teams[0] is string)
+        && hi is list && hi.size() <= 16 && (hi == [] || hi[0] is string)
+        && inc.get('featured', false) is bool
+        && inc.get('trending', false) is bool
+        && inc.id == ext.id
+        && inc.organizerId == ext.organizerId
+        && inc.createdAt == ext.createdAt
+        && (
+          (em is string && em.lower() == 'www.mabsharsound@gmail.com')
+          || isEventNonBootUpdate(inc, ext, request.auth.uid)
+        );
     }
 
     function isValidEventRule(d) {
@@ -230,7 +433,7 @@ service cloud.firestore {
         && isStr(d.description, 5, 1500)
         && (!('minimumAge' in d) || (d.minimumAge is number && d.minimumAge >= 0 && d.minimumAge <= 99))
         && (!('transferAllowed' in d) || d.transferAllowed is bool)
-        && (!('prohibitedItems' in d) || (d.prohibitedItems is list && d.prohibitedItems.size() <= 20 && (d.prohibitedItems.size() == 0 || d.prohibitedItems[0] is string)))
+        && (!('prohibitedItems' in d) || (d.prohibitedItems is list && d.prohibitedItems.size() <= 20 && (d.prohibitedItems.size() == 0 ? true : d.prohibitedItems[0] is string)))
         && d.mandatory is bool
         && d.sortOrder is number && d.sortOrder >= 0 && d.sortOrder <= 1000
         && isStr(d.createdAt, 10, 64)
@@ -241,7 +444,7 @@ service cloud.firestore {
       return d.keys().hasAll(['id', 'group', 'name', 'active'])
         && d.keys().hasOnly(['id', 'group', 'name', 'active'])
         && isValidId(d.id)
-        && d.group in ['SPORTS', 'GAMING', 'OTHER']
+        && d.group in ['SPORTS', 'GAMING', 'MUSIC_FESTIVALS', 'CULTURAL_RELIGIOUS', 'FOOD_LIFESTYLE', 'ENTERTAINMENT', 'BUSINESS_EDUCATION', 'OTHER']
         && isStr(d.name, 2, 64)
         && d.active is bool;
     }
@@ -411,6 +614,7 @@ service cloud.firestore {
         && d.maxUses is number && d.maxUses >= 1
         && d.usedCount is number && d.usedCount >= 0 && d.usedCount <= d.maxUses
         && d.active is bool
+        && (!('expiresAt' in d) || isStr(d.expiresAt, 0, 32))
         && isStr(d.createdAt, 10, 64);
     }
 
@@ -474,6 +678,17 @@ service cloud.firestore {
         && d.severity in ['info', 'warning', 'critical']
         && (!('details' in d) || isStr(d.details, 0, 500))
         && isStr(d.createdAt, 10, 64);
+    }
+
+    function isValidSystemMeta(d) {
+      return d.keys().hasAll(['id', 'initialized', 'initializedBy', 'version', 'seededEventsCount', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'initialized', 'initializedBy', 'version', 'seededEventsCount', 'updatedAt'])
+        && isValidId(d.id)
+        && d.initialized is bool
+        && isValidId(d.initializedBy)
+        && d.version is number && d.version >= 1 && d.version <= 1000
+        && d.seededEventsCount is number && d.seededEventsCount >= 0 && d.seededEventsCount <= 1000
+        && isStr(d.updatedAt, 10, 64);
     }
 
     // Collection Rules
@@ -546,32 +761,64 @@ service cloud.firestore {
     }
 
     match /players/{playerId} {
-      allow get: if isValidId(playerId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.status in ['confirmed', 'checked_in'] || isAdmin());
-      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.status in ['confirmed', 'checked_in'] || isAdmin());
+      allow get: if isValidId(playerId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.organizerId == request.auth.uid || isAdmin());
       allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(playerId) && isValidPlayer(incoming())
-        && incoming().userId == request.auth.uid
-        && exists(/databases/$(database)/documents/events/$(incoming().eventId));
+        && incoming().id == playerId
+        && (
+          isAdmin()
+          || (incoming().userId == request.auth.uid
+            && incoming().status == 'pending'
+            && incoming().entryFeePaid == false
+            && get(/databases/$(database)/documents/events/$(incoming().eventId)).data.status == 'published')
+        );
       allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(playerId) && isValidPlayer(incoming())
         && incoming().id == existing().id && incoming().userId == existing().userId && incoming().eventId == existing().eventId && incoming().createdAt == existing().createdAt
         && (isAdmin()
-          || (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['gamerOrPlayerTag', 'teamName', 'division', 'updatedAt']))
-          || (get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchSlot', 'updatedAt'])));
-      allow delete: if isAdmin() && isValidId(playerId);
+          || (existing().userId == request.auth.uid && existing().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['gamerOrPlayerTag', 'teamName', 'division', 'updatedAt']))
+          || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchSlot', 'updatedAt'])));
+      allow delete: if isValidId(playerId) && (isAdmin() || (isVerified() && existing().userId == request.auth.uid && existing().status in ['pending', 'disqualified']) || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid));
+    }
+
+    match /tournament_teams/{teamId} {
+      allow get: if isValidId(teamId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(teamId) && isValidTournamentTeam(incoming())
+        && incoming().id == teamId
+        && isPublishedTournamentEvent(incoming().eventId, incoming().organizerId)
+        && (isAdmin() || (incoming().userId == request.auth.uid && incoming().status == 'pending'));
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(teamId) && isValidTournamentTeam(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (existing().userId == request.auth.uid && existing().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['teamName', 'teamKey', 'captainName', 'captainTag', 'contactEmail', 'contactPhone', 'division', 'country', 'players', 'notes', 'updatedAt']))
+          || (existing().organizerId == request.auth.uid && isApprovedOrganizer() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchSlot', 'reviewNote', 'updatedAt']))
+        );
+      allow delete: if isValidId(teamId) && (isAdmin() || (isApprovedOrganizer() && existing().organizerId == request.auth.uid) || (isVerified() && existing().userId == request.auth.uid && existing().status in ['pending', 'rejected']));
+    }
+
+    match /tournament_matches/{matchId} {
+      allow get: if isValidId(matchId) && (
+        resource == null
+        || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()))
+      );
+      allow list: if get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()));
+      allow create: if isVerified() && isValidId(matchId) && isValidTournamentMatch(incoming())
+        && incoming().id == matchId
+        && isTournamentEventOwnerOrAdmin(incoming().eventId, incoming().organizerId);
+      allow update: if isVerified() && isValidId(matchId) && isValidTournamentMatch(incoming())
+        && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
+        && (isAdmin() || (isApprovedOrganizer() && existing().organizerId == request.auth.uid));
+      allow delete: if isVerified() && isValidId(matchId) && (isAdmin() || (isApprovedOrganizer() && existing().organizerId == request.auth.uid));
     }
 
     match /events/{eventId} {
       allow get: if isValidId(eventId) && (resource == null || resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin());
       allow list: if resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
-      allow create: if isVerified() && isValidId(eventId) && isValidEvent(incoming())
-        && (isAdmin() || (incoming().soldQuantity == 0 && incoming().organizerId == request.auth.uid && isApprovedOrganizer()));
-      allow update: if isVerified() && isValidId(eventId) && isValidEvent(incoming())
-        && incoming().id == existing().id && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
-        && (
-          isAdmin()
-          || (existing().organizerId == request.auth.uid && isApprovedOrganizer() && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'shortDescription', 'categoryGroup', 'category', 'description', 'posterUrl', 'galleryUrls', 'participatingTeams', 'highlights', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'doorsOpenTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'status', 'refundPolicy', 'minimumAge', 'ageRestrictionNote', 'contactEmail', 'contactPhone', 'contactWebsite', 'taxRatePct', 'licenseCode', 'updatedAt']))
-          || (isAccountActivated() && existing().status == 'published' && incoming().diff(existing()).affectedKeys().hasOnly(['soldQuantity', 'updatedAt']) && incoming().soldQuantity >= existing().soldQuantity && incoming().soldQuantity <= existing().totalQuantity)
-          || (isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['ratingAvg', 'reviewCount', 'updatedAt']))
-        );
+      allow create: if request.auth != null && isValidEventCreate(eventId, request.auth.token);
+      allow update: if request.auth != null && isValidEventUpdate(eventId, request.auth.token);
       allow delete: if isAdmin() && isValidId(eventId);
     }
 
@@ -787,6 +1034,13 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create: if isVerified() && isValidId(logId) && isValidAuditLog(incoming()) && incoming().actorUid == request.auth.uid;
       allow update, delete: if false;
+    }
+
+    match /system_meta/{metaId} {
+      allow get: if isValidId(metaId) && (resource == null || resource.data.initialized == true || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(metaId) && isValidSystemMeta(incoming()) && incoming().id == metaId && incoming().initializedBy == request.auth.uid;
+      allow delete: if isAdmin() && isValidId(metaId);
     }
   }
 }

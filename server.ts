@@ -249,18 +249,44 @@ app.post('/api/admin/verify-session', rateLimit(60, 60_000), async (req: Request
 
     const isBootstrapOwner = verified.email.trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
 
-    const [userDoc, adminDoc] = await Promise.all([
-      fetchFirestoreDocWithToken(idToken, 'users', verified.uid).catch(() => null),
-      fetchFirestoreDocWithToken(idToken, 'admins', verified.uid).catch(() => null),
+    const readDocWithStatus = async (collectionName: string, docId: string) => {
+      try {
+        const docData = await fetchFirestoreDocWithToken(idToken, collectionName, docId);
+        return { docData, error: null as string | null };
+      } catch (err) {
+        return {
+          docData: null,
+          error: err instanceof Error ? err.message : `Failed reading ${collectionName}/${docId}`,
+        };
+      }
+    };
+
+    const [userRes, adminRes] = await Promise.all([
+      readDocWithStatus('users', verified.uid),
+      readDocWithStatus('admins', verified.uid),
     ]);
 
+    if (userRes.error || adminRes.error) {
+      return res.status(403).json({
+        authorized: false,
+        uid: verified.uid,
+        email: verified.email,
+        emailVerified: true,
+        isBootstrapOwner,
+        error: 'FIRESTORE_ADMIN_VERIFY_FAILED',
+        message: [userRes.error, adminRes.error].filter(Boolean).join(' | '),
+      });
+    }
+
+    const userDoc = userRes.docData;
+    const adminDoc = adminRes.docData;
     const role = userDoc?.fields?.role?.stringValue || 'none';
     const status = userDoc?.fields?.status?.stringValue || 'missing';
     const hasAdminDoc = Boolean(adminDoc);
-    const isActiveAdminRecord = status === 'active' && (role === 'super_admin' || hasAdminDoc);
-    const authorized = isBootstrapOwner || isActiveAdminRecord;
+    const authorized = status === 'active' && role === 'super_admin' && hasAdminDoc;
 
     if (!authorized) {
+      const needsInit = isBootstrapOwner && (status === 'missing' || role !== 'super_admin' || !hasAdminDoc);
       return res.status(403).json({
         authorized: false,
         uid: verified.uid,
@@ -269,12 +295,19 @@ app.post('/api/admin/verify-session', rateLimit(60, 60_000), async (req: Request
         role,
         status,
         hasAdminDoc,
-        isBootstrapOwner: false,
-        error: status === 'suspended' ? 'ACCOUNT_SUSPENDED' : 'NOT_SUPER_ADMIN',
+        isBootstrapOwner,
+        error:
+          status === 'suspended'
+            ? 'ACCOUNT_SUSPENDED'
+            : needsInit
+              ? 'ADMIN_BOOTSTRAP_REQUIRED'
+              : 'NOT_SUPER_ADMIN',
         message:
           status === 'suspended'
-            ? 'This account is suspended and cannot access the Super Admin Console.'
-            : `Access denied for ${verified.email || verified.uid}: assigned role "${role}" does not hold Super Admin privileges.`,
+            ? 'This account is suspended in Firestore and cannot access the Super Admin Console.'
+            : needsInit
+              ? `Firestore Super Admin registry is incomplete for ${verified.email} (role=${role}, status=${status}, adminDoc=${hasAdminDoc ? 'present' : 'missing'}). Run Primary Super Admin Initialization.`
+              : `Access denied for ${verified.email || verified.uid}: Firestore profile (role=${role}, status=${status}, adminDoc=${hasAdminDoc ? 'present' : 'missing'}) does not hold active Super Admin authorization.`,
       });
     }
 
@@ -283,8 +316,8 @@ app.post('/api/admin/verify-session', rateLimit(60, 60_000), async (req: Request
       uid: verified.uid,
       email: verified.email,
       emailVerified: true,
-      role: isBootstrapOwner ? 'super_admin' : role,
-      status: isBootstrapOwner && status === 'missing' ? 'active' : status,
+      role,
+      status,
       hasAdminDoc,
       isBootstrapOwner,
       verifiedAt: new Date().toISOString(),

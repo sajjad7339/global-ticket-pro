@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   DEFAULT_COMMISSION_CONFIG,
@@ -9,11 +9,12 @@ import {
   SEED_TICKET_TYPES,
 } from '../data/catalog';
 import { isRtlLanguage } from '../i18n/translations';
-import { auth, formatPermissionError, isBootstrapAdminEmail } from '../lib/firebase';
+import { auth, formatPermissionError } from '../lib/firebase';
 import {
   ensureUserProfile,
   seedInitialMarketplaceCatalog,
   subscribePublicCatalog,
+  upgradeLegacyFsdEventIfNeeded,
 } from '../services/firestoreService';
 import type {
   CommissionConfig,
@@ -51,6 +52,9 @@ interface AppContextValue {
   setActiveView: (view: ActiveView) => void;
   selectedEventId: string | null;
   openEventDetail: (eventId: string) => void;
+  openTournamentRegistration: (eventId: string) => void;
+  catalogReady: boolean;
+  catalogError: string;
   selectedCountry: string;
   setSelectedCountry: (country: string) => void;
   selectedCurrency: string;
@@ -92,6 +96,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [language, setLanguage] = useState<LanguageCode>('en');
 
   const [events, setEvents] = useState<EventItem[]>(SEED_EVENTS);
+  const [catalogReady, setCatalogReady] = useState(false);
+  const [catalogError, setCatalogError] = useState('');
   const [ticketTypes, setTicketTypes] = useState<TicketType[]>(SEED_TICKET_TYPES);
   const [eventRules, setEventRules] = useState<EventRule[]>(SEED_EVENT_RULES);
   const [countries, setCountries] = useState<CountryConfig[]>(DEFAULT_COUNTRIES);
@@ -107,8 +113,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.lang = language;
   }, [isRtl, language]);
 
+  const bootstrappedUidRef = useRef<string | null>(null);
+
   useEffect(() => {
+    let active = true;
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
       setFirebaseUser(user);
       setAuthError('');
       if (user) {
@@ -120,39 +130,71 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             photoURL: user.photoURL,
             emailVerified: user.emailVerified,
           });
+          if (!active) return;
           setProfile(userProf);
           setLanguage(userProf.language || 'en');
           setSelectedCurrency(userProf.currency || 'USD');
+
           if (
+            bootstrappedUidRef.current !== user.uid &&
             user.emailVerified === true &&
-            (isBootstrapAdminEmail(user.email) || userProf.role === 'super_admin')
+            userProf.status === 'active' &&
+            userProf.role === 'super_admin'
           ) {
-            await seedInitialMarketplaceCatalog(user.uid);
+            bootstrappedUidRef.current = user.uid;
+            try {
+              await seedInitialMarketplaceCatalog(user.uid, {
+                forceSync: false,
+                throwIfNotAdmin: false,
+              });
+              await upgradeLegacyFsdEventIfNeeded({ quiet: true });
+            } catch (seedErr) {
+              if (!active) return;
+              bootstrappedUidRef.current = null;
+              console.error('Failed initializing marketplace catalog:', seedErr);
+              setAuthError(
+                formatPermissionError(seedErr, 'Failed to initialize marketplace catalog records.')
+              );
+            }
           }
         } catch (e) {
+          if (!active) return;
           console.error('Failed loading profile:', e);
           setAuthError(formatPermissionError(e, 'Failed to initialize your account profile.'));
         }
       } else {
+        bootstrappedUidRef.current = null;
         setProfile(null);
       }
-      setAuthReady(true);
+      if (active) {
+        setAuthReady(true);
+      }
     });
 
     return () => {
+      active = false;
       unsubAuth();
     };
   }, []);
 
   useEffect(() => {
     if (!authReady) return;
+    setCatalogError('');
     const catalogUnsubs = subscribePublicCatalog({
-      onEvents: setEvents,
+      onEvents: (nextEvents) => {
+        setCatalogError('');
+        setEvents(nextEvents);
+      },
       onTicketTypes: setTicketTypes,
       onEventRules: setEventRules,
       onCountries: setCountries,
       onCurrencies: setCurrencies,
       onCommissionConfig: setCommissionConfig,
+      onReady: () => setCatalogReady(true),
+      onError: (err) => {
+        setCatalogReady(true);
+        setCatalogError(formatPermissionError(err, 'Unable to load live event catalog.'));
+      },
     });
     return () => {
       catalogUnsubs.forEach((u) => u());
@@ -162,21 +204,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const isAdmin = Boolean(
     firebaseUser &&
       firebaseUser.emailVerified === true &&
-      (isBootstrapAdminEmail(firebaseUser.email) ||
-        (profile?.role === 'super_admin' && profile?.status === 'active'))
+      profile?.role === 'super_admin' &&
+      profile?.status === 'active'
   );
 
-  const openEventDetail = (eventId: string) => {
+  const clearAuthError = useCallback(() => setAuthError(''), []);
+
+  const openEventDetail = useCallback((eventId: string) => {
     setSelectedEventId(eventId);
     setActiveView('event_detail');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }, []);
 
-  const openScannerWithPayload = (payload: string) => {
+  const openTournamentRegistration = useCallback((eventId: string) => {
+    setSelectedEventId(eventId);
+    setActiveView('players');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openScannerWithPayload = useCallback((payload: string) => {
     setScannerPrefill(payload);
     setActiveView('scanner');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }, []);
+
+  const triggerRefresh = useCallback(() => {
+    setRefreshNotice((n) => n + 1);
+  }, []);
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -185,12 +239,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       profile,
       setProfile,
       authError,
-      clearAuthError: () => setAuthError(''),
+      clearAuthError,
       isAdmin,
       activeView,
       setActiveView,
       selectedEventId,
       openEventDetail,
+      openTournamentRegistration,
+      catalogReady,
+      catalogError,
       selectedCountry,
       setSelectedCountry,
       selectedCurrency,
@@ -205,7 +262,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       currencies,
       commissionConfig,
       refreshNotice,
-      triggerRefresh: () => setRefreshNotice((n) => n + 1),
+      triggerRefresh,
       scannerPrefill,
       setScannerPrefill,
       openScannerWithPayload,
@@ -215,9 +272,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       firebaseUser,
       profile,
       authError,
+      clearAuthError,
       isAdmin,
       activeView,
       selectedEventId,
+      openEventDetail,
+      openTournamentRegistration,
+      catalogReady,
+      catalogError,
       selectedCountry,
       selectedCurrency,
       language,
@@ -229,7 +291,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       currencies,
       commissionConfig,
       refreshNotice,
+      triggerRefresh,
       scannerPrefill,
+      openScannerWithPayload,
     ]
   );
 
