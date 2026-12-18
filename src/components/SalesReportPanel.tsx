@@ -46,7 +46,8 @@ export function SalesReportPanel({
       if (statusFilter === 'confirmed' && b.status !== 'confirmed') return false;
       if (statusFilter === 'refunded' && b.status !== 'refunded' && b.status !== 'refund_requested') return false;
       if (dateFilter) {
-        const key = granularity === 'daily' ? b.createdAt.slice(0, 10) : b.createdAt.slice(0, 7);
+        const created = b.createdAt || '';
+        const key = granularity === 'daily' ? created.slice(0, 10) : created.slice(0, 7);
         if (!key.startsWith(dateFilter)) return false;
       }
       return true;
@@ -56,7 +57,8 @@ export function SalesReportPanel({
   const buckets = useMemo<PeriodBucket[]>(() => {
     const map = new Map<string, PeriodBucket>();
     for (const b of filteredBookings) {
-      const period = granularity === 'daily' ? b.createdAt.slice(0, 10) : b.createdAt.slice(0, 7);
+      const created = b.createdAt || '';
+      const period = (granularity === 'daily' ? created.slice(0, 10) : created.slice(0, 7)) || 'unknown';
       const existing = map.get(period) || {
         period,
         orders: 0,
@@ -386,17 +388,17 @@ export function SalesReportPanel({
             ) : (
               filteredBookings.slice(0, 50).map((b) => (
                 <tr key={b.id} className="hover:bg-slate-50">
-                  <td className="py-2.5 px-4 font-mono text-slate-500">{b.createdAt.slice(0, 10)}</td>
+                  <td className="py-2.5 px-4 font-mono text-slate-500">{(b.createdAt || '').slice(0, 10)}</td>
                   <td className="py-2.5 px-4 font-mono text-[#09142B]">{b.id}</td>
                   <td className="py-2.5 px-4 font-medium text-[#09142B] max-w-[200px] truncate">
                     {eventMap.get(b.eventId)?.title || b.eventId}
                   </td>
-                  <td className="py-2.5 px-4 uppercase font-mono text-[11px]">{b.paymentProvider.replace('_', ' ')}</td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums">{b.quantity}</td>
+                  <td className="py-2.5 px-4 uppercase font-mono text-[11px]">{(b.paymentProvider || '').replace(/_/g, ' ')}</td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums">{b.quantity ?? 0}</td>
                   <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold">
-                    {formatCurrencyValue(b.totalAmount, selectedCurrency, currencies)}
+                    {formatCurrencyValue(b.totalAmount ?? 0, selectedCurrency, currencies)}
                   </td>
-                  <td className="py-2.5 px-4 capitalize font-semibold">{b.status.replace('_', ' ')}</td>
+                  <td className="py-2.5 px-4 capitalize font-semibold">{(b.status || '').replace(/_/g, ' ')}</td>
                 </tr>
               ))
             )}

@@ -369,7 +369,7 @@ export function CustomerTicketsView() {
                     <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
                       {formatCurrencyValue(b.totalAmount, selectedCurrency, currencies)}
                     </td>
-                    <td className="py-3 px-4 capitalize text-xs font-semibold">{b.status.replace('_', ' ')}</td>
+                    <td className="py-3 px-4 capitalize text-xs font-semibold">{(b.status || '').replace(/_/g, ' ')}</td>
                     <td className="py-3 px-4 text-right">
                       {b.status === 'confirmed' && (
                         <button

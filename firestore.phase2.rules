@@ -1,0 +1,1099 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'www.mabsharsound@gmail.com';
+    }
+
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isNotSuspended() {
+      return isBootstrapAdmin() || (!userExists() ? true : userData().status != 'suspended');
+    }
+
+    function isAccountActivated() {
+      return isBootstrapAdmin() || (!userExists() ? true : userData().status == 'active');
+    }
+
+    function organizerExists() {
+      return exists(/databases/$(database)/documents/organizers/$(request.auth.uid));
+    }
+
+    function organizerData() {
+      return get(/databases/$(database)/documents/organizers/$(request.auth.uid)).data;
+    }
+
+    function isApprovedOrganizer() {
+      return isBootstrapAdmin() || (
+        userExists()
+          ? (userData().status == 'active' &&
+             userData().role in ['organizer', 'super_admin'] &&
+             (organizerExists() ? organizerData().approvalStatus == 'approved' : false))
+          : false
+      );
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        (('email' in request.auth.token) &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'www.mabsharsound@gmail.com') ||
+        (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) && (!userExists() ? true : userData().status == 'active')) ||
+        (userExists() ? (userData().role == 'super_admin' && userData().status == 'active') : false)
+      );
+    }
+
+    function isStr(val, min, max) {
+      return val is string && val.size() >= min && val.size() <= max;
+    }
+
+    // Validation Helpers
+    function isValidUser(d) {
+      return d.keys().hasAll(['uid', 'fullName', 'email', 'country', 'language', 'currency', 'role', 'status', 'kycStatus', 'acceptedTerms', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'fullName', 'email', 'phone', 'avatarUrl', 'country', 'city', 'language', 'currency', 'role', 'status', 'kycStatus', 'acceptedTerms', 'createdAt', 'updatedAt'])
+        && isValidId(d.uid)
+        && isStr(d.fullName, 1, 120)
+        && isStr(d.email, 3, 200)
+        && (!('phone' in d) || isStr(d.phone, 0, 32))
+        && (!('avatarUrl' in d) || isStr(d.avatarUrl, 0, 500))
+        && isStr(d.country, 2, 80)
+        && (!('city' in d) || isStr(d.city, 0, 80))
+        && d.language in ['en', 'ur', 'ar', 'es', 'fr', 'de', 'zh', 'hi', 'pt']
+        && isStr(d.currency, 3, 6)
+        && d.role in ['customer', 'organizer', 'seller', 'player', 'super_admin']
+        && d.status in ['active', 'suspended', 'pending_kyc']
+        && d.kycStatus in ['unverified', 'pending', 'verified', 'rejected']
+        && d.acceptedTerms is bool
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidUserPublic(d) {
+      return d.keys().hasAll(['uid', 'displayName', 'country', 'role', 'verifiedBadge', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'displayName', 'avatarUrl', 'country', 'role', 'verifiedBadge', 'updatedAt'])
+        && isValidId(d.uid)
+        && isStr(d.displayName, 1, 120)
+        && (!('avatarUrl' in d) || isStr(d.avatarUrl, 0, 500))
+        && isStr(d.country, 2, 80)
+        && d.role in ['customer', 'organizer', 'seller', 'player', 'super_admin']
+        && d.verifiedBadge is bool
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidAdmin(d) {
+      return d.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(d.uid)
+        && isStr(d.email, 3, 200)
+        && isStr(d.grantedAt, 10, 64);
+    }
+
+    function isValidOrganizer(d) {
+      return d.keys().hasAll(['id', 'userId', 'organizationName', 'country', 'approvalStatus', 'subscriptionPlan', 'eventLimit', 'kycVerified', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'organizationName', 'country', 'city', 'approvalStatus', 'subscriptionPlan', 'eventLimit', 'ratingAvg', 'reviewCount', 'kycVerified', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && isStr(d.organizationName, 2, 140)
+        && isStr(d.country, 2, 80)
+        && (!('city' in d) || isStr(d.city, 0, 80))
+        && d.approvalStatus in ['pending', 'approved', 'suspended', 'rejected']
+        && d.subscriptionPlan in ['starter', 'pro', 'enterprise']
+        && d.eventLimit is number && d.eventLimit >= 1 && d.eventLimit <= 10000
+        && (!('ratingAvg' in d) || (d.ratingAvg is number && d.ratingAvg >= 0 && d.ratingAvg <= 5))
+        && (!('reviewCount' in d) || (d.reviewCount is number && d.reviewCount >= 0))
+        && d.kycVerified is bool
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidSeller(d) {
+      return d.keys().hasAll(['id', 'userId', 'organizerId', 'sellerCode', 'displayName', 'commissionPct', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'organizerId', 'sellerCode', 'displayName', 'commissionPct', 'status', 'totalSalesCount', 'totalCommissionUsd', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && isValidId(d.organizerId)
+        && isStr(d.sellerCode, 4, 32)
+        && isStr(d.displayName, 2, 120)
+        && d.commissionPct is number && d.commissionPct >= 0 && d.commissionPct <= 50
+        && (!('totalSalesCount' in d) || (d.totalSalesCount is number && d.totalSalesCount >= 0))
+        && (!('totalCommissionUsd' in d) || (d.totalCommissionUsd is number && d.totalCommissionUsd >= 0))
+        && d.status in ['invited', 'active', 'suspended']
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidPlayer(d) {
+      return d.keys().hasAll(['id', 'userId', 'eventId', 'gamerOrPlayerTag', 'country', 'entryFeePaid', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'eventId', 'gamerOrPlayerTag', 'teamName', 'division', 'country', 'entryFeePaid', 'ticketId', 'status', 'matchSlot', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && isValidId(d.eventId)
+        && isStr(d.gamerOrPlayerTag, 2, 64)
+        && (!('teamName' in d) || isStr(d.teamName, 0, 80))
+        && (!('division' in d) || isStr(d.division, 0, 60))
+        && isStr(d.country, 2, 80)
+        && d.entryFeePaid is bool
+        && (!('ticketId' in d) || isStr(d.ticketId, 0, 128))
+        && d.status in ['pending', 'confirmed', 'checked_in', 'disqualified']
+        && (!('matchSlot' in d) || isStr(d.matchSlot, 0, 120))
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidTournamentTeam(d) {
+      return d.keys().hasAll(['id', 'userId', 'eventId', 'organizerId', 'teamName', 'teamKey', 'captainName', 'captainTag', 'contactEmail', 'contactPhone', 'division', 'country', 'players', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'eventId', 'organizerId', 'teamName', 'teamKey', 'captainName', 'captainTag', 'contactEmail', 'contactPhone', 'division', 'country', 'players', 'notes', 'status', 'matchSlot', 'reviewNote', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isStr(d.teamName, 2, 80)
+        && isStr(d.teamKey, 2, 80) && d.teamKey.matches('^[a-z0-9_\\-]+$')
+        && isStr(d.captainName, 2, 120)
+        && isStr(d.captainTag, 2, 64)
+        && isStr(d.contactEmail, 3, 200)
+        && isStr(d.contactPhone, 7, 32)
+        && isStr(d.division, 2, 60)
+        && isStr(d.country, 2, 80)
+        && d.players is list && d.players.size() >= 1 && d.players.size() <= 25 && d.players[0] is string
+        && (!('notes' in d) || isStr(d.notes, 0, 300))
+        && d.status in ['pending', 'approved', 'rejected', 'checked_in']
+        && (!('matchSlot' in d) || isStr(d.matchSlot, 0, 120))
+        && (!('reviewNote' in d) || isStr(d.reviewNote, 0, 240))
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidTournamentMatch(d) {
+      return d.keys().hasAll(['id', 'eventId', 'organizerId', 'roundName', 'matchNumber', 'teamAId', 'teamAName', 'teamBId', 'teamBName', 'matchDate', 'matchTime', 'venue', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'eventId', 'organizerId', 'roundName', 'matchNumber', 'teamAId', 'teamAName', 'teamBId', 'teamBName', 'matchDate', 'matchTime', 'venue', 'status', 'scoreSummary', 'notes', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isStr(d.roundName, 2, 64)
+        && d.matchNumber is number && d.matchNumber >= 1 && d.matchNumber <= 500
+        && isStr(d.teamAId, 1, 128) && isStr(d.teamAName, 2, 80)
+        && isStr(d.teamBId, 1, 128) && isStr(d.teamBName, 2, 80)
+        && d.teamAName.lower() != d.teamBName.lower()
+        && d.matchDate is string && d.matchDate.size() == 10 && d.matchDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && d.matchTime is string && d.matchTime.size() == 5 && d.matchTime.matches('^([01]\\d|2[0-3]):[0-5]\\d$')
+        && isStr(d.venue, 2, 160)
+        && d.status in ['scheduled', 'live', 'completed', 'postponed', 'cancelled']
+        && (!('scoreSummary' in d) || isStr(d.scoreSummary, 0, 120))
+        && (!('notes' in d) || isStr(d.notes, 0, 300))
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isPublishedTournamentEvent(eventId, organizerId) {
+      let ev = get(/databases/$(database)/documents/events/$(eventId));
+      return ev != null
+        && ev.data.status == 'published'
+        && ev.data.organizerId == organizerId
+        && (ev.data.get('eventFormat', 'standard') == 'tournament' || (!('eventFormat' in ev.data) && ev.data.categoryGroup in ['SPORTS', 'GAMING']));
+    }
+
+    function isTournamentEventOwnerOrAdmin(eventId, organizerId) {
+      let ev = get(/databases/$(database)/documents/events/$(eventId));
+      return ev != null
+        && ev.data.organizerId == organizerId
+        && (ev.data.get('eventFormat', 'standard') == 'tournament' || (!('eventFormat' in ev.data) && ev.data.categoryGroup in ['SPORTS', 'GAMING']))
+        && (isAdmin() || (isApprovedOrganizer() && ev.data.organizerId == request.auth.uid));
+    }
+
+    function isValidTournamentMeta(m) {
+      let tn = m.get('tournamentName', '');
+      let gs = m.get('gameOrSport', '');
+      let rd = m.get('registrationDeadline', '');
+      let ms = m.get('matchSchedule', '');
+      let trs = m.get('tournamentRulesSummary', '');
+      let pp = m.get('prizePool', '');
+      let efn = m.get('entryFeeNote', '');
+      return m.keys().hasOnly(['tournamentName', 'gameOrSport', 'registrationDeadline', 'matchSchedule', 'tournamentRulesSummary', 'prizePool', 'entryFeeNote'])
+        && tn is string && tn.size() <= 160
+        && gs is string && gs.size() <= 80
+        && rd is string && rd.size() <= 40
+        && ms is string && ms.size() <= 1000
+        && trs is string && trs.size() <= 1500
+        && pp is string && pp.size() <= 120
+        && efn is string && efn.size() <= 200;
+    }
+
+    function isValidFestivalMeta(m) {
+      let fn = m.get('festivalName', '');
+      let ft = m.get('festivalType', '');
+      let perf = m.get('performers', []);
+      let ss = m.get('scheduleSummary', '');
+      return m.keys().hasOnly(['festivalName', 'festivalType', 'performers', 'scheduleSummary'])
+        && fn is string && fn.size() <= 160
+        && ft is string && ft.size() <= 80
+        && perf is list && perf.size() <= 30 && (perf == [] || perf[0] is string)
+        && ss is string && ss.size() <= 1000;
+    }
+
+    function isValidEventPart1(d) {
+      let minAge = d.get('minimumAge', 0);
+      let taxPct = d.get('taxRatePct', 0);
+      let rAvg = d.get('ratingAvg', 0);
+      let rc = d.get('reviewCount', 0);
+      let shortDesc = d.get('shortDescription', '');
+      let poster = d.get('posterUrl', '');
+      let doors = d.get('doorsOpenTime', '');
+      let ageNote = d.get('ageRestrictionNote', '');
+      let cEmail = d.get('contactEmail', '');
+      let cPhone = d.get('contactPhone', '');
+      return d.keys().hasOnly(['id', 'organizerId', 'organizerName', 'title', 'shortDescription', 'categoryGroup', 'category', 'eventFormat', 'tournamentMeta', 'festivalMeta', 'description', 'posterUrl', 'galleryUrls', 'participatingTeams', 'highlights', 'country', 'city', 'venue', 'eventDate', 'eventTime', 'doorsOpenTime', 'saleStartDate', 'saleEndDate', 'baseCurrency', 'basePrice', 'totalQuantity', 'soldQuantity', 'status', 'featured', 'trending', 'refundPolicy', 'minimumAge', 'ageRestrictionNote', 'contactEmail', 'contactPhone', 'contactWebsite', 'taxRatePct', 'licenseCode', 'ratingAvg', 'reviewCount', 'createdAt', 'updatedAt'])
+        && d.id.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && d.organizerId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && d.organizerName is string && d.organizerName != '' && d.organizerName.size() <= 140
+        && d.title is string && d.title.size() >= 3 && d.title.size() <= 160
+        && d.categoryGroup in ['SPORTS', 'GAMING', 'MUSIC_FESTIVALS', 'CULTURAL_RELIGIOUS', 'FOOD_LIFESTYLE', 'ENTERTAINMENT', 'BUSINESS_EDUCATION', 'OTHER']
+        && d.category is string && d.category.size() >= 2 && d.category.size() <= 64
+        && d.description is string && d.description.size() >= 10 && d.description.size() <= 4000
+        && d.country is string && d.country.size() >= 2 && d.country.size() <= 80
+        && d.city is string && d.city.size() >= 2 && d.city.size() <= 80
+        && d.venue is string && d.venue.size() >= 2 && d.venue.size() <= 160
+        && d.status in ['draft', 'published', 'paused', 'cancelled', 'completed', 'rejected']
+        && d.refundPolicy in ['flexible', 'moderate', 'strict', 'no_refund']
+        && minAge >= 0 && minAge <= 99
+        && taxPct >= 0 && taxPct <= 50
+        && rAvg >= 0 && rAvg <= 5
+        && rc >= 0
+        && shortDesc is string && shortDesc.size() <= 320
+        && poster is string && poster.size() <= 1000
+        && doors is string && doors.size() <= 32
+        && ageNote is string && ageNote.size() <= 200
+        && cEmail is string && cEmail.size() <= 200
+        && cPhone is string && cPhone.size() <= 40;
+    }
+
+    function isEventNonBootCreate(inc, uid) {
+      let ud = get(/databases/$(database)/documents/users/$(uid));
+      let u = ud.data;
+      let od = get(/databases/$(database)/documents/organizers/$(uid));
+      return ud != null
+        ? (u.status == 'active' && (
+            u.role == 'super_admin'
+            || (u.role == 'organizer' && inc.organizerId == uid && inc.soldQuantity == 0 && od != null && od.data.approvalStatus == 'approved')
+            || exists(/databases/$(database)/documents/admins/$(uid))
+          ))
+        : exists(/databases/$(database)/documents/admins/$(uid));
+    }
+
+    function isEventNonBootUpdate(inc, ext, uid) {
+      let ud = get(/databases/$(database)/documents/users/$(uid));
+      let u = ud.data;
+      let od = get(/databases/$(database)/documents/organizers/$(uid));
+      let ak = inc.diff(ext).affectedKeys();
+      return ud != null
+        ? (u.status == 'active' && (
+            u.role == 'super_admin'
+            || (u.role == 'organizer' && ext.organizerId == uid && od != null && od.data.approvalStatus == 'approved' && !ak.hasAny(['organizerName', 'soldQuantity', 'featured', 'trending', 'ratingAvg', 'reviewCount']))
+            || exists(/databases/$(database)/documents/admins/$(uid))
+            || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
+            || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])
+          ))
+        : (exists(/databases/$(database)/documents/admins/$(uid))
+           || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
+           || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt']));
+    }
+
+    function isValidEventCreate(eventId, tok) {
+      let inc = request.resource.data;
+      let em = tok.get('email', '');
+      let cWeb = inc.get('contactWebsite', '');
+      let lic = inc.get('licenseCode', '');
+      let g = inc.get('galleryUrls', []);
+      let teams = inc.get('participatingTeams', []);
+      let hi = inc.get('highlights', []);
+      let tq = inc.totalQuantity;
+      let sq = inc.soldQuantity;
+      return tok.email_verified == true
+        && eventId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && isValidEventPart1(inc)
+        && inc.createdAt is string && inc.createdAt.size() >= 10 && inc.createdAt.size() <= 64
+        && inc.updatedAt is string && inc.updatedAt.size() >= 10 && inc.updatedAt.size() <= 64
+        && inc.eventDate is string && inc.eventDate.size() >= 4 && inc.eventDate.size() <= 32
+        && inc.eventTime is string && inc.eventTime.size() >= 2 && inc.eventTime.size() <= 16
+        && inc.saleStartDate is string && inc.saleStartDate.size() >= 4 && inc.saleStartDate.size() <= 32
+        && inc.saleEndDate is string && inc.saleEndDate.size() >= 4 && inc.saleEndDate.size() <= 32
+        && inc.baseCurrency is string && inc.baseCurrency.size() in [3, 4, 5, 6]
+        && inc.basePrice >= 0
+        && tq >= 1 && tq <= 1000000
+        && sq >= 0 && sq <= tq
+        && cWeb is string && cWeb.size() <= 300
+        && lic is string && lic.size() <= 64
+        && inc.get('eventFormat', 'standard') in ['standard', 'tournament', 'festival']
+        && ('tournamentMeta' in inc
+          ? (!('festivalMeta' in inc) && isValidTournamentMeta(inc.tournamentMeta))
+          : (!('festivalMeta' in inc) || isValidFestivalMeta(inc.festivalMeta)))
+        && g is list && g.size() <= 8 && (g == [] || g[0] is string)
+        && teams is list && teams.size() <= 24 && (teams == [] || teams[0] is string)
+        && hi is list && hi.size() <= 16 && (hi == [] || hi[0] is string)
+        && inc.get('featured', false) is bool
+        && inc.get('trending', false) is bool
+        && (
+          (em is string && em.lower() == 'www.mabsharsound@gmail.com')
+          || isEventNonBootCreate(inc, request.auth.uid)
+        );
+    }
+
+    function isValidEventUpdate(eventId, tok) {
+      let inc = request.resource.data;
+      let ext = resource.data;
+      let em = tok.get('email', '');
+      let cWeb = inc.get('contactWebsite', '');
+      let lic = inc.get('licenseCode', '');
+      let g = inc.get('galleryUrls', []);
+      let teams = inc.get('participatingTeams', []);
+      let hi = inc.get('highlights', []);
+      let tq = inc.totalQuantity;
+      let sq = inc.soldQuantity;
+      return tok.email_verified == true
+        && eventId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && isValidEventPart1(inc)
+        && inc.createdAt is string && inc.createdAt.size() >= 10 && inc.createdAt.size() <= 64
+        && inc.updatedAt is string && inc.updatedAt.size() >= 10 && inc.updatedAt.size() <= 64
+        && inc.eventDate is string && inc.eventDate.size() >= 4 && inc.eventDate.size() <= 32
+        && inc.eventTime is string && inc.eventTime.size() >= 2 && inc.eventTime.size() <= 16
+        && inc.saleStartDate is string && inc.saleStartDate.size() >= 4 && inc.saleStartDate.size() <= 32
+        && inc.saleEndDate is string && inc.saleEndDate.size() >= 4 && inc.saleEndDate.size() <= 32
+        && inc.baseCurrency is string && inc.baseCurrency.size() in [3, 4, 5, 6]
+        && inc.basePrice >= 0
+        && tq >= 1 && tq <= 1000000
+        && sq >= 0 && sq <= tq
+        && cWeb is string && cWeb.size() <= 300
+        && lic is string && lic.size() <= 64
+        && inc.get('eventFormat', 'standard') in ['standard', 'tournament', 'festival']
+        && ('tournamentMeta' in inc
+          ? (!('festivalMeta' in inc) && isValidTournamentMeta(inc.tournamentMeta))
+          : (!('festivalMeta' in inc) || isValidFestivalMeta(inc.festivalMeta)))
+        && g is list && g.size() <= 8 && (g == [] || g[0] is string)
+        && teams is list && teams.size() <= 24 && (teams == [] || teams[0] is string)
+        && hi is list && hi.size() <= 16 && (hi == [] || hi[0] is string)
+        && inc.get('featured', false) is bool
+        && inc.get('trending', false) is bool
+        && inc.id == ext.id
+        && inc.organizerId == ext.organizerId
+        && inc.createdAt == ext.createdAt
+        && (
+          (em is string && em.lower() == 'www.mabsharsound@gmail.com')
+          || isEventNonBootUpdate(inc, ext, request.auth.uid)
+        );
+    }
+
+    function isValidEventRule(d) {
+      return d.keys().hasAll(['id', 'eventId', 'organizerId', 'category', 'title', 'description', 'mandatory', 'sortOrder', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'eventId', 'organizerId', 'category', 'templateKey', 'title', 'description', 'minimumAge', 'transferAllowed', 'prohibitedItems', 'mandatory', 'sortOrder', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && d.category in ['refund_cancellation', 'ticket_transfer', 'age_restriction', 'entry_qr', 'prohibited_safety']
+        && (!('templateKey' in d) || isStr(d.templateKey, 0, 64))
+        && isStr(d.title, 2, 140)
+        && isStr(d.description, 5, 1500)
+        && (!('minimumAge' in d) || (d.minimumAge is number && d.minimumAge >= 0 && d.minimumAge <= 99))
+        && (!('transferAllowed' in d) || d.transferAllowed is bool)
+        && (!('prohibitedItems' in d) || (d.prohibitedItems is list && d.prohibitedItems.size() <= 20 && (d.prohibitedItems.size() == 0 ? true : d.prohibitedItems[0] is string)))
+        && d.mandatory is bool
+        && d.sortOrder is number && d.sortOrder >= 0 && d.sortOrder <= 1000
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidEventCategory(d) {
+      return d.keys().hasAll(['id', 'group', 'name', 'active'])
+        && d.keys().hasOnly(['id', 'group', 'name', 'active'])
+        && isValidId(d.id)
+        && d.group in ['SPORTS', 'GAMING', 'MUSIC_FESTIVALS', 'CULTURAL_RELIGIOUS', 'FOOD_LIFESTYLE', 'ENTERTAINMENT', 'BUSINESS_EDUCATION', 'OTHER']
+        && isStr(d.name, 2, 64)
+        && d.active is bool;
+    }
+
+    function isValidTicketType(d) {
+      return d.keys().hasAll(['id', 'eventId', 'organizerId', 'name', 'price', 'currency', 'quantity', 'sold', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'eventId', 'organizerId', 'name', 'price', 'currency', 'quantity', 'sold', 'perks', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && d.name in ['General Admission', 'VIP', 'Premium', 'Backstage', 'Player Entry', 'Team Registration', 'Free Entry']
+        && d.price is number && d.price >= 0
+        && isStr(d.currency, 3, 6)
+        && d.quantity is number && d.quantity >= 1
+        && d.sold is number && d.sold >= 0 && d.sold <= d.quantity
+        && (!('perks' in d) || isStr(d.perks, 0, 300))
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidTicket(d) {
+      return d.keys().hasAll(['id', 'ticketNumber', 'qrPayload', 'qrSignature', 'bookingId', 'eventId', 'organizerId', 'ticketTypeId', 'ticketTypeName', 'userId', 'customerName', 'eventTitle', 'eventDate', 'venue', 'price', 'currency', 'paymentStatus', 'entryStatus', 'purchasedAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'ticketNumber', 'qrPayload', 'qrSignature', 'bookingId', 'eventId', 'organizerId', 'ticketTypeId', 'ticketTypeName', 'userId', 'customerName', 'eventTitle', 'eventDate', 'venue', 'price', 'currency', 'paymentStatus', 'entryStatus', 'scannedAt', 'scannedBy', 'sellerId', 'acceptedEventRules', 'acceptedRulesAt', 'rulesSummary', 'purchasedAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isStr(d.ticketNumber, 6, 64)
+        && isStr(d.qrPayload, 10, 600)
+        && isStr(d.qrSignature, 16, 128)
+        && isValidId(d.bookingId)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isValidId(d.ticketTypeId)
+        && isStr(d.ticketTypeName, 2, 64)
+        && isValidId(d.userId)
+        && isStr(d.customerName, 1, 120)
+        && isStr(d.eventTitle, 1, 160)
+        && isStr(d.eventDate, 4, 32)
+        && isStr(d.venue, 2, 160)
+        && d.price is number && d.price >= 0
+        && isStr(d.currency, 3, 6)
+        && d.paymentStatus in ['paid', 'free', 'refunded', 'pending']
+        && d.entryStatus in ['valid', 'used', 'cancelled']
+        && (!('scannedAt' in d) || isStr(d.scannedAt, 0, 64))
+        && (!('scannedBy' in d) || isStr(d.scannedBy, 0, 128))
+        && (!('sellerId' in d) || isStr(d.sellerId, 0, 128))
+        && (!('acceptedEventRules' in d) || d.acceptedEventRules is bool)
+        && (!('acceptedRulesAt' in d) || isStr(d.acceptedRulesAt, 0, 64))
+        && (!('rulesSummary' in d) || isStr(d.rulesSummary, 0, 2000))
+        && isStr(d.purchasedAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidBooking(d) {
+      return d.keys().hasAll(['id', 'userId', 'eventId', 'organizerId', 'ticketTypeId', 'quantity', 'unitPrice', 'totalAmount', 'currency', 'paymentProvider', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'eventId', 'organizerId', 'ticketTypeId', 'quantity', 'unitPrice', 'discountAmount', 'taxAmount', 'platformFee', 'sellerCommission', 'organizerNet', 'totalAmount', 'currency', 'couponCode', 'sellerId', 'paymentProvider', 'paymentSessionId', 'acceptedEventRules', 'acceptedRulesAt', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isValidId(d.ticketTypeId)
+        && d.quantity is number && d.quantity >= 1 && d.quantity <= 50
+        && d.unitPrice is number && d.unitPrice >= 0
+        && (!('discountAmount' in d) || (d.discountAmount is number && d.discountAmount >= 0))
+        && (!('taxAmount' in d) || (d.taxAmount is number && d.taxAmount >= 0))
+        && (!('platformFee' in d) || (d.platformFee is number && d.platformFee >= 0))
+        && (!('sellerCommission' in d) || (d.sellerCommission is number && d.sellerCommission >= 0))
+        && (!('organizerNet' in d) || (d.organizerNet is number && d.organizerNet >= 0))
+        && d.totalAmount is number && d.totalAmount >= 0
+        && isStr(d.currency, 3, 6)
+        && (!('couponCode' in d) || isStr(d.couponCode, 0, 40))
+        && (!('sellerId' in d) || isStr(d.sellerId, 0, 128))
+        && d.paymentProvider in ['free', 'test_mode', 'stripe', 'paypal', 'apple_pay', 'google_pay', 'local']
+        && (!('paymentSessionId' in d) || isStr(d.paymentSessionId, 0, 200))
+        && (!('acceptedEventRules' in d) || d.acceptedEventRules is bool)
+        && (!('acceptedRulesAt' in d) || isStr(d.acceptedRulesAt, 0, 64))
+        && d.status in ['confirmed', 'refund_requested', 'refunded', 'cancelled']
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidPayment(d) {
+      return d.keys().hasAll(['id', 'bookingId', 'userId', 'organizerId', 'provider', 'amount', 'currency', 'status', 'verifiedByServer', 'createdAt'])
+        && d.keys().hasOnly(['id', 'bookingId', 'userId', 'organizerId', 'provider', 'providerRef', 'amount', 'currency', 'status', 'verifiedByServer', 'createdAt'])
+        && isValidId(d.id)
+        && isValidId(d.bookingId)
+        && isValidId(d.userId)
+        && isValidId(d.organizerId)
+        && d.provider in ['free', 'test_mode', 'stripe', 'paypal', 'apple_pay', 'google_pay', 'local']
+        && (!('providerRef' in d) || isStr(d.providerRef, 0, 200))
+        && d.amount is number && d.amount >= 0
+        && isStr(d.currency, 3, 6)
+        && d.status in ['succeeded', 'refunded', 'failed']
+        && d.verifiedByServer is bool
+        && isStr(d.createdAt, 10, 64);
+    }
+
+    function isValidRefund(d) {
+      return d.keys().hasAll(['id', 'bookingId', 'userId', 'organizerId', 'eventId', 'amount', 'currency', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'bookingId', 'userId', 'organizerId', 'eventId', 'amount', 'currency', 'reason', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.bookingId)
+        && isValidId(d.userId)
+        && isValidId(d.organizerId)
+        && isValidId(d.eventId)
+        && d.amount is number && d.amount >= 0
+        && isStr(d.currency, 3, 6)
+        && isStr(d.reason, 5, 500)
+        && d.status in ['requested', 'approved', 'rejected', 'processed']
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidCommission(d) {
+      return d.keys().hasAll(['id', 'type', 'percentagePct', 'fixedTicketFeeUsd', 'defaultSellerCommissionPct', 'withdrawalFeePct', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'type', 'percentagePct', 'fixedTicketFeeUsd', 'defaultSellerCommissionPct', 'withdrawalFeePct', 'bookingId', 'amountUsd', 'updatedAt'])
+        && isValidId(d.id)
+        && d.type in ['config', 'ledger']
+        && d.percentagePct is number && d.percentagePct >= 0 && d.percentagePct <= 50
+        && d.fixedTicketFeeUsd is number && d.fixedTicketFeeUsd >= 0 && d.fixedTicketFeeUsd <= 100
+        && d.defaultSellerCommissionPct is number && d.defaultSellerCommissionPct >= 0 && d.defaultSellerCommissionPct <= 50
+        && d.withdrawalFeePct is number && d.withdrawalFeePct >= 0 && d.withdrawalFeePct <= 25
+        && (!('bookingId' in d) || isStr(d.bookingId, 0, 128))
+        && (!('amountUsd' in d) || (d.amountUsd is number && d.amountUsd >= 0))
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidWallet(d) {
+      return d.keys().hasAll(['id', 'userId', 'ownerType', 'currency', 'totalEarnings', 'availableBalance', 'pendingBalance', 'withdrawnAmount', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'ownerType', 'currency', 'totalEarnings', 'availableBalance', 'pendingBalance', 'withdrawnAmount', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && d.ownerType in ['organizer', 'seller']
+        && isStr(d.currency, 3, 6)
+        && d.totalEarnings is number && d.totalEarnings >= 0
+        && d.availableBalance is number && d.availableBalance >= 0
+        && d.pendingBalance is number && d.pendingBalance >= 0
+        && d.withdrawnAmount is number && d.withdrawnAmount >= 0
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidPayout(d) {
+      return d.keys().hasAll(['id', 'userId', 'walletId', 'amount', 'feeAmount', 'netAmount', 'currency', 'method', 'destinationMask', 'kycVerified', 'fraudCheckPassed', 'status', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'userId', 'walletId', 'amount', 'feeAmount', 'netAmount', 'currency', 'method', 'destinationMask', 'kycVerified', 'fraudCheckPassed', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && isValidId(d.walletId)
+        && d.amount is number && d.amount > 0
+        && d.feeAmount is number && d.feeAmount >= 0
+        && d.netAmount is number && d.netAmount >= 0
+        && isStr(d.currency, 3, 6)
+        && d.method in ['bank_transfer', 'stripe_connect', 'paypal_payout']
+        && isStr(d.destinationMask, 4, 80)
+        && d.kycVerified is bool
+        && d.fraudCheckPassed is bool
+        && d.status in ['pending', 'approved', 'paid', 'rejected']
+        && isStr(d.createdAt, 10, 64)
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    function isValidCoupon(d) {
+      return d.keys().hasAll(['id', 'eventId', 'organizerId', 'code', 'discountPct', 'maxUses', 'usedCount', 'active', 'createdAt'])
+        && d.keys().hasOnly(['id', 'eventId', 'organizerId', 'code', 'discountPct', 'maxUses', 'usedCount', 'active', 'expiresAt', 'createdAt'])
+        && isValidId(d.id)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isStr(d.code, 3, 40)
+        && d.discountPct is number && d.discountPct >= 1 && d.discountPct <= 100
+        && d.maxUses is number && d.maxUses >= 1
+        && d.usedCount is number && d.usedCount >= 0 && d.usedCount <= d.maxUses
+        && d.active is bool
+        && (!('expiresAt' in d) || isStr(d.expiresAt, 0, 32))
+        && isStr(d.createdAt, 10, 64);
+    }
+
+    function isValidReview(d) {
+      return d.keys().hasAll(['id', 'eventId', 'organizerId', 'userId', 'authorName', 'rating', 'comment', 'verifiedPurchase', 'reported', 'createdAt'])
+        && d.keys().hasOnly(['id', 'eventId', 'organizerId', 'userId', 'authorName', 'rating', 'comment', 'verifiedPurchase', 'reported', 'createdAt'])
+        && isValidId(d.id)
+        && isValidId(d.eventId)
+        && isValidId(d.organizerId)
+        && isValidId(d.userId)
+        && isStr(d.authorName, 1, 120)
+        && d.rating is number && d.rating >= 1 && d.rating <= 5
+        && isStr(d.comment, 3, 1000)
+        && d.verifiedPurchase is bool
+        && d.reported is bool
+        && isStr(d.createdAt, 10, 64);
+    }
+
+    function isValidNotification(d) {
+      return d.keys().hasAll(['id', 'userId', 'type', 'title', 'body', 'channel', 'read', 'createdAt'])
+        && d.keys().hasOnly(['id', 'userId', 'type', 'title', 'body', 'channel', 'read', 'createdAt'])
+        && isValidId(d.id)
+        && isValidId(d.userId)
+        && d.type in ['ticket_purchase', 'payment', 'event_update', 'event_cancelled', 'refund', 'player_registration', 'seller_sale', 'payout']
+        && isStr(d.title, 2, 120)
+        && isStr(d.body, 2, 500)
+        && d.channel in ['in_app', 'email', 'push', 'sms']
+        && d.read is bool
+        && isStr(d.createdAt, 10, 64);
+    }
+
+    function isValidCountry(d) {
+      return d.keys().hasAll(['id', 'name', 'defaultCurrency', 'taxRatePct', 'supportedPayments', 'enabled'])
+        && d.keys().hasOnly(['id', 'name', 'defaultCurrency', 'taxRatePct', 'supportedPayments', 'enabled'])
+        && isValidId(d.id)
+        && isStr(d.name, 2, 80)
+        && isStr(d.defaultCurrency, 3, 6)
+        && d.taxRatePct is number && d.taxRatePct >= 0 && d.taxRatePct <= 50
+        && d.supportedPayments is list && d.supportedPayments.size() >= 1 && d.supportedPayments.size() <= 10 && d.supportedPayments[0] is string
+        && d.enabled is bool;
+    }
+
+    function isValidCurrency(d) {
+      return d.keys().hasAll(['id', 'symbol', 'name', 'rateToUsd', 'enabled'])
+        && d.keys().hasOnly(['id', 'symbol', 'name', 'rateToUsd', 'enabled'])
+        && isValidId(d.id)
+        && isStr(d.symbol, 1, 8)
+        && isStr(d.name, 2, 60)
+        && d.rateToUsd is number && d.rateToUsd > 0
+        && d.enabled is bool;
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['id', 'actorUid', 'action', 'targetCollection', 'targetId', 'severity', 'createdAt'])
+        && d.keys().hasOnly(['id', 'actorUid', 'action', 'targetCollection', 'targetId', 'severity', 'details', 'createdAt'])
+        && isValidId(d.id)
+        && isValidId(d.actorUid)
+        && isStr(d.action, 2, 80)
+        && isStr(d.targetCollection, 2, 64)
+        && isStr(d.targetId, 1, 128)
+        && d.severity in ['info', 'warning', 'critical']
+        && (!('details' in d) || isStr(d.details, 0, 500))
+        && isStr(d.createdAt, 10, 64);
+    }
+
+    function isValidSystemMeta(d) {
+      return d.keys().hasAll(['id', 'initialized', 'initializedBy', 'version', 'seededEventsCount', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'initialized', 'initializedBy', 'version', 'seededEventsCount', 'updatedAt'])
+        && isValidId(d.id)
+        && d.initialized is bool
+        && isValidId(d.initializedBy)
+        && d.version is number && d.version >= 1 && d.version <= 1000
+        && d.seededEventsCount is number && d.seededEventsCount >= 0 && d.seededEventsCount <= 1000
+        && isStr(d.updatedAt, 10, 64);
+    }
+
+    // Collection Rules
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && (
+          (isBootstrapAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
+          (incoming().role in ['customer', 'organizer', 'seller', 'player']
+            && incoming().status in ['active', 'pending_kyc']
+            && incoming().kycStatus == 'unverified')
+        );
+      allow update: if isVerified() && isValidId(userId) && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin() ||
+          (request.auth.uid == userId
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'phone', 'avatarUrl', 'country', 'city', 'language', 'currency', 'role', 'kycStatus', 'updatedAt'])
+            && incoming().role in ['customer', 'organizer', 'seller', 'player']
+            && incoming().status == existing().status
+            && (incoming().kycStatus == existing().kycStatus || (existing().kycStatus in ['unverified', 'rejected'] && incoming().kycStatus == 'pending')))
+        );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /users_public/{userId} {
+      allow get: if isValidId(userId) && (resource == null || resource.data.uid is string);
+      allow list: if resource.data.uid is string;
+      allow create: if isVerified() && isValidId(userId) && isValidUserPublic(incoming())
+        && incoming().uid == userId
+        && ((request.auth.uid == userId && incoming().role != 'super_admin' && incoming().verifiedBadge == false) || isAdmin());
+      allow update: if isVerified() && isValidId(userId) && isValidUserPublic(incoming()) && incoming().uid == existing().uid
+        && ((request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'country', 'updatedAt']) && incoming().role == existing().role && incoming().verifiedBadge == existing().verifiedBadge) || isAdmin());
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(userId) && isValidAdmin(incoming()) && incoming().uid == userId;
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /organizers/{organizerId} {
+      allow get: if isValidId(organizerId) && (resource == null || resource.data.approvalStatus == 'approved' || (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin());
+      allow list: if resource.data.approvalStatus == 'approved' || (isSignedIn() && resource.data.userId == request.auth.uid) || isAdmin();
+      allow create: if isVerified() && isValidId(organizerId) && isValidOrganizer(incoming())
+        && ((incoming().userId == request.auth.uid && incoming().approvalStatus == 'pending' && isAccountActivated()) || isAdmin());
+      allow update: if isVerified() && isValidId(organizerId) && isValidOrganizer(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt
+        && ((existing().userId == request.auth.uid && isAccountActivated() && !(existing().approvalStatus in ['suspended', 'rejected']) && incoming().diff(existing()).affectedKeys().hasOnly(['organizationName', 'country', 'city', 'updatedAt'])) || isAdmin());
+      allow delete: if isAdmin() && isValidId(organizerId);
+    }
+
+    match /sellers/{sellerId} {
+      allow get: if isValidId(sellerId) && isSignedIn() && (resource == null || resource.data.status == 'active' || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.status == 'active' || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(sellerId) && isValidSeller(incoming()) && (((incoming().organizerId == request.auth.uid || incoming().userId == request.auth.uid) && isAccountActivated()) || isAdmin());
+      allow update: if isVerified() && isValidId(sellerId) && isValidSeller(incoming())
+        && incoming().id == existing().id && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
+        && (isAdmin()
+          || (isAccountActivated() && existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['commissionPct', 'status', 'updatedAt']))
+          || (isAccountActivated() && existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'status', 'totalSalesCount', 'totalCommissionUsd', 'updatedAt']))
+          || (isAccountActivated() && existing().status == 'active' && incoming().diff(existing()).affectedKeys().hasOnly(['totalSalesCount', 'totalCommissionUsd', 'updatedAt']) && incoming().totalSalesCount >= existing().totalSalesCount));
+      allow delete: if isAdmin() && isValidId(sellerId);
+    }
+
+    match /players/{playerId} {
+      allow get: if isValidId(playerId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(playerId) && isValidPlayer(incoming())
+        && incoming().id == playerId
+        && (
+          isAdmin()
+          || (incoming().userId == request.auth.uid
+            && incoming().status == 'pending'
+            && incoming().entryFeePaid == false
+            && get(/databases/$(database)/documents/events/$(incoming().eventId)).data.status == 'published')
+        );
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(playerId) && isValidPlayer(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId && incoming().eventId == existing().eventId && incoming().createdAt == existing().createdAt
+        && (isAdmin()
+          || (existing().userId == request.auth.uid && existing().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['gamerOrPlayerTag', 'teamName', 'division', 'updatedAt']))
+          || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchSlot', 'updatedAt'])));
+      allow delete: if isValidId(playerId) && (isAdmin() || (isVerified() && existing().userId == request.auth.uid && existing().status in ['pending', 'disqualified']) || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid));
+    }
+
+    match /tournament_teams/{teamId} {
+      allow get: if isValidId(teamId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(teamId) && isValidTournamentTeam(incoming())
+        && incoming().id == teamId
+        && isPublishedTournamentEvent(incoming().eventId, incoming().organizerId)
+        && (isAdmin() || (incoming().userId == request.auth.uid && incoming().status == 'pending'));
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(teamId) && isValidTournamentTeam(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (existing().userId == request.auth.uid && existing().status == 'pending' && incoming().diff(existing()).affectedKeys().hasOnly(['teamName', 'teamKey', 'captainName', 'captainTag', 'contactEmail', 'contactPhone', 'division', 'country', 'players', 'notes', 'updatedAt']))
+          || (existing().organizerId == request.auth.uid && isApprovedOrganizer() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'matchSlot', 'reviewNote', 'updatedAt']))
+        );
+      allow delete: if isValidId(teamId) && (isAdmin() || (isApprovedOrganizer() && existing().organizerId == request.auth.uid) || (isVerified() && existing().userId == request.auth.uid && existing().status in ['pending', 'rejected']));
+    }
+
+    match /tournament_matches/{matchId} {
+      allow get: if isValidId(matchId) && (
+        resource == null
+        || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()))
+      );
+      allow list: if get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()));
+      // Option B (Trusted Cloud Run Backend): All match creations, result updates, and deletions
+      // execute exclusively via the authenticated backend using Firebase Admin SDK.
+      allow create, update, delete: if false;
+    }
+
+    match /tournament_bracket_configs/{eventId} {
+      allow get: if isValidId(eventId) && (
+        resource == null
+        || get(/databases/$(database)/documents/events/$(eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()))
+      );
+      allow list: if get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()));
+      allow create, update, delete: if false;
+    }
+
+    match /tournament_advancements/{advId} {
+      allow get: if isValidId(advId) && (
+        resource == null
+        || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()))
+      );
+      allow list: if get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()));
+      allow create, update, delete: if false;
+    }
+
+    match /tournament_slot_claims/{claimId} {
+      allow get: if isValidId(claimId) && (
+        resource == null
+        || get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()))
+      );
+      allow list: if get(/databases/$(database)/documents/events/$(resource.data.eventId)).data.status in ['published', 'paused', 'completed', 'cancelled']
+        || (isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin()));
+      allow create, update, delete: if false;
+    }
+
+    match /tournament_knockout_entries/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && (
+        resource == null
+        || resource.data.organizerId == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    match /tournament_stage_team_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    match /events/{eventId} {
+      allow get: if isValidId(eventId) && (resource == null || resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin());
+      allow list: if resource.data.status in ['published', 'paused', 'completed', 'cancelled'] || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
+      allow create: if request.auth != null && isValidEventCreate(eventId, request.auth.token);
+      allow update: if request.auth != null && isValidEventUpdate(eventId, request.auth.token);
+      allow delete: if isAdmin() && isValidId(eventId);
+    }
+
+    match /event_rules/{ruleId} {
+      allow get: if isValidId(ruleId) && (
+        resource == null ||
+        resource.data.eventId is string ||
+        resource.data.sortOrder >= 0 ||
+        (isSignedIn() && resource.data.organizerId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if resource.data.eventId is string || resource.data.sortOrder >= 0 || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
+      allow create: if isVerified() && isValidId(ruleId) && isValidEventRule(incoming())
+        && (
+          (isAdmin() && existsAfter(/databases/$(database)/documents/events/$(incoming().eventId)))
+          || (incoming().organizerId == request.auth.uid
+            && isApprovedOrganizer()
+            && getAfter(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid)
+        );
+      allow update: if isVerified() && isValidId(ruleId) && isValidEventRule(incoming())
+        && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'templateKey', 'title', 'description', 'minimumAge', 'transferAllowed', 'prohibitedItems', 'mandatory', 'sortOrder', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(ruleId)
+        && (isAdmin() || (isApprovedOrganizer() && get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid));
+    }
+
+    match /event_categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (resource == null || resource.data.active == true || isAdmin());
+      allow list: if resource.data.active == true || isAdmin();
+      allow create, update: if isAdmin() && isValidId(categoryId) && isValidEventCategory(incoming());
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    match /ticket_types/{ticketTypeId} {
+      allow get: if isValidId(ticketTypeId) && (
+        resource == null ||
+        resource.data.eventId is string ||
+        resource.data.quantity >= 0 ||
+        (isSignedIn() && resource.data.organizerId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if resource.data.eventId is string || resource.data.quantity >= 0 || (isSignedIn() && resource.data.organizerId == request.auth.uid) || isAdmin();
+      allow create: if isVerified() && isValidId(ticketTypeId) && isValidTicketType(incoming())
+        && (
+          isAdmin()
+          || (incoming().sold == 0
+            && incoming().organizerId == request.auth.uid
+            && isApprovedOrganizer()
+            && getAfter(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid)
+        );
+      allow update: if isVerified() && isValidId(ticketTypeId) && isValidTicketType(incoming())
+        && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (isApprovedOrganizer()
+            && (existing().organizerId == request.auth.uid || get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid)
+            && incoming().sold == existing().sold
+            && incoming().quantity >= existing().sold
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'currency', 'quantity', 'perks', 'updatedAt']))
+          || (isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['sold', 'updatedAt']) && incoming().sold > existing().sold && incoming().sold <= existing().quantity)
+        );
+      allow delete: if isVerified() && isValidId(ticketTypeId)
+        && (isAdmin() || (existing().sold == 0 && isApprovedOrganizer() && (existing().organizerId == request.auth.uid || get(/databases/$(database)/documents/events/$(existing().eventId)).data.organizerId == request.auth.uid)));
+    }
+
+    match /tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(ticketId) && isValidTicket(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().entryStatus == 'valid'
+        && exists(/databases/$(database)/documents/events/$(incoming().eventId))
+        && existsAfter(/databases/$(database)/documents/bookings/$(incoming().bookingId));
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(ticketId) && isValidTicket(incoming())
+        && incoming().id == existing().id && incoming().ticketNumber == existing().ticketNumber && incoming().qrSignature == existing().qrSignature && incoming().userId == existing().userId
+        && (isAdmin()
+          || (existing().organizerId == request.auth.uid && existing().entryStatus == 'valid' && incoming().entryStatus == 'used' && incoming().diff(existing()).affectedKeys().hasOnly(['entryStatus', 'scannedAt', 'scannedBy', 'updatedAt']))
+          || (existing().organizerId == request.auth.uid && existing().entryStatus == 'valid' && incoming().entryStatus == 'cancelled' && incoming().paymentStatus == 'refunded' && incoming().diff(existing()).affectedKeys().hasOnly(['entryStatus', 'paymentStatus', 'updatedAt'])));
+      allow delete: if isAdmin() && isValidId(ticketId);
+    }
+
+    match /bookings/{bookingId} {
+      allow get: if isValidId(bookingId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(bookingId) && isValidBooking(incoming())
+        && incoming().userId == request.auth.uid
+        && exists(/databases/$(database)/documents/events/$(incoming().eventId));
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(bookingId) && isValidBooking(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt
+        && (isAdmin()
+          || (existing().userId == request.auth.uid && existing().status == 'confirmed' && incoming().status == 'refund_requested' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
+      allow delete: if isAdmin() && isValidId(bookingId);
+    }
+
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(paymentId) && isValidPayment(incoming())
+        && incoming().userId == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/bookings/$(incoming().bookingId));
+      allow update: if isAdmin() && isValidId(paymentId) && isValidPayment(incoming());
+      allow delete: if isAdmin() && isValidId(paymentId);
+    }
+
+    match /refunds/{refundId} {
+      allow get: if isValidId(refundId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(refundId) && isValidRefund(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'requested'
+        && exists(/databases/$(database)/documents/bookings/$(incoming().bookingId));
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(refundId) && isValidRefund(incoming())
+        && existing().status == 'requested'
+        && incoming().id == existing().id && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt
+        && (isAdmin() || (existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
+      allow delete: if isAdmin() && isValidId(refundId);
+    }
+
+    match /commissions/{commissionId} {
+      allow get: if isValidId(commissionId) && (resource == null || resource.data.type == 'config' || isAdmin());
+      allow list: if resource.data.type == 'config' || isAdmin();
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(commissionId) && isValidCommission(incoming()) && (incoming().type == 'ledger' || isAdmin());
+      allow update: if isAdmin() && isValidId(commissionId) && isValidCommission(incoming());
+      allow delete: if isAdmin() && isValidId(commissionId);
+    }
+
+    match /wallets/{walletId} {
+      allow get: if isValidId(walletId) && isSignedIn() && (
+        walletId == 'wallet_' + request.auth.uid ||
+        walletId == 'wallet_seller_' + request.auth.uid ||
+        resource == null ||
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(walletId) && isValidWallet(incoming()) && ((incoming().userId == request.auth.uid && isAccountActivated()) || isAdmin());
+      allow update: if isVerified() && isValidId(walletId) && isValidWallet(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId
+        && ((existing().userId == request.auth.uid && isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['totalEarnings', 'availableBalance', 'pendingBalance', 'withdrawnAmount', 'updatedAt'])) || isAdmin());
+      allow delete: if isAdmin() && isValidId(walletId);
+    }
+
+    match /payouts/{payoutId} {
+      allow get: if isValidId(payoutId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(payoutId) && isValidPayout(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && exists(/databases/$(database)/documents/wallets/$(incoming().walletId));
+      allow update: if isAdmin() && isValidId(payoutId) && isValidPayout(incoming());
+      allow delete: if isAdmin() && isValidId(payoutId);
+    }
+
+    match /coupons/{couponId} {
+      allow get: if isValidId(couponId) && isSignedIn() && (resource == null || resource.data.active == true || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.active == true || resource.data.organizerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && isValidId(couponId) && isValidCoupon(incoming())
+        && (exists(/databases/$(database)/documents/events/$(incoming().eventId)) || existsAfter(/databases/$(database)/documents/events/$(incoming().eventId)))
+        && (isAdmin() || (incoming().organizerId == request.auth.uid && isAccountActivated() && get(/databases/$(database)/documents/events/$(incoming().eventId)).data.organizerId == request.auth.uid));
+      allow update: if isVerified() && isValidId(couponId) && isValidCoupon(incoming())
+        && incoming().id == existing().id && incoming().eventId == existing().eventId && incoming().organizerId == existing().organizerId
+        && (isAdmin()
+          || (isAccountActivated() && existing().organizerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'maxUses', 'discountPct', 'expiresAt']))
+          || (isAccountActivated() && incoming().diff(existing()).affectedKeys().hasOnly(['usedCount']) && incoming().usedCount == existing().usedCount + 1 && incoming().usedCount <= existing().maxUses));
+      allow delete: if isAdmin() && isValidId(couponId);
+    }
+
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && (resource == null || resource.data.verifiedPurchase == true || isAdmin());
+      allow list: if resource.data.verifiedPurchase == true || isAdmin();
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(reviewId) && isValidReview(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().reported == false
+        && exists(/databases/$(database)/documents/events/$(incoming().eventId));
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(reviewId) && isValidReview(incoming())
+        && incoming().id == existing().id && incoming().userId == existing().userId
+        && (isAdmin() || (incoming().reported == true && incoming().diff(existing()).affectedKeys().hasOnly(['reported'])));
+      allow delete: if isAdmin() && isValidId(reviewId);
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isSignedIn() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(notificationId) && isValidNotification(incoming())
+        && (incoming().userId == request.auth.uid || isAdmin());
+      allow update: if isVerified() && (isAccountActivated() || isAdmin()) && isValidId(notificationId) && isValidNotification(incoming())
+        && (existing().userId == request.auth.uid || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isAdmin() && isValidId(notificationId);
+    }
+
+    match /countries/{countryId} {
+      allow get: if isValidId(countryId) && (resource == null || resource.data.enabled == true || isAdmin());
+      allow list: if resource.data.enabled == true || isAdmin();
+      allow create, update: if isAdmin() && isValidId(countryId) && isValidCountry(incoming());
+      allow delete: if isAdmin() && isValidId(countryId);
+    }
+
+    match /currencies/{currencyId} {
+      allow get: if isValidId(currencyId) && (resource == null || resource.data.enabled == true || isAdmin());
+      allow list: if resource.data.enabled == true || isAdmin();
+      allow create, update: if isAdmin() && isValidId(currencyId) && isValidCurrency(incoming());
+      allow delete: if isAdmin() && isValidId(currencyId);
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerified() && isNotSuspended() && isValidId(logId) && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && !(incoming().targetCollection in [
+          'tournament_matches',
+          'tournament_advancements',
+          'tournament_slot_claims',
+          'tournament_bracket_configs',
+          'tournament_knockout_entries',
+          'tournament_stage_team_locks'
+        ])
+        && !incoming().action.lower().matches('.*(tournament|advancement|knockout|slot_claim|match_created|match_updated|match_deleted).*');
+      allow update, delete: if false;
+    }
+
+    match /system_meta/{metaId} {
+      allow get: if isValidId(metaId) && (resource == null || resource.data.initialized == true || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(metaId) && isValidSystemMeta(incoming()) && incoming().id == metaId && incoming().initializedBy == request.auth.uid;
+      allow delete: if isAdmin() && isValidId(metaId);
+    }
+  }
+}

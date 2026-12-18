@@ -30,6 +30,7 @@ export enum OperationType {
 
 export interface FirestoreErrorInfo {
   error: string;
+  errorCode?: string | null;
   operationType: OperationType;
   path: string | null;
   authInfo: {
@@ -46,8 +47,16 @@ export interface FirestoreErrorInfo {
 }
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  const errorCode =
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : null;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
+    errorCode,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -69,6 +78,13 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
 export function formatPermissionError(err: unknown, fallback = 'Operation failed.'): string {
   let raw = fallback;
+  let code: string | null | undefined =
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : null;
   let op: string | undefined;
   let path: string | null | undefined;
   let uid: string | null | undefined = auth.currentUser?.uid;
@@ -80,6 +96,7 @@ export function formatPermissionError(err: unknown, fallback = 'Operation failed
       const parsed = JSON.parse(err.message) as Partial<FirestoreErrorInfo>;
       if (parsed && typeof parsed.error === 'string') {
         raw = parsed.error;
+        code = parsed.errorCode ?? code;
         op = parsed.operationType;
         path = parsed.path;
         if (parsed.authInfo) {
@@ -95,22 +112,31 @@ export function formatPermissionError(err: unknown, fallback = 'Operation failed
   }
 
   const lower = raw.toLowerCase();
-  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
+  const codeLower = (code || '').toLowerCase();
+  const rawDetails = [code ? `code=${code}` : null, raw ? `message="${raw}"` : null]
+    .filter(Boolean)
+    .join(', ');
+
+  if (
+    lower.includes('missing or insufficient permissions') ||
+    lower.includes('permission-denied') ||
+    codeLower.includes('permission-denied')
+  ) {
     if (!uid) {
-      return 'Authentication required: Please sign in before performing this action.';
+      return `Authentication required: Please sign in before performing this action.${rawDetails ? ` [Firebase: ${rawDetails}]` : ''}`;
     }
     if (emailVerified !== true) {
-      return 'Email verification required: Please verify your email or sign in with a verified Google account.';
+      return `Email verification required: Please verify your email or sign in with a verified Google account.${rawDetails ? ` [Firebase: ${rawDetails}]` : ''}`;
     }
     const target = path ? ` (${op || 'access'} on ${path})` : '';
-    return `Permission denied${target}: Your account is not authorized to modify or access this record, or your profile status is suspended.`;
+    return `Permission denied${target}: Your account is not authorized to modify or access this record, or your profile status is suspended.${rawDetails ? ` [Firebase: ${rawDetails}]` : ''}`;
   }
 
-  if (lower.includes('client is offline') || lower.includes('unavailable')) {
-    return 'Unable to reach Firebase Firestore right now. Please check your connection and retry.';
+  if (lower.includes('client is offline') || lower.includes('unavailable') || codeLower.includes('unavailable')) {
+    return `Unable to reach Firebase Firestore right now. Please check your connection and retry.${rawDetails ? ` [Firebase: ${rawDetails}]` : ''}`;
   }
 
-  return raw;
+  return code && !raw.includes(code) ? `[${code}] ${raw}` : raw;
 }
 
 export async function testConnection(): Promise<boolean> {

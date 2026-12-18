@@ -24,11 +24,19 @@ import {
   Sparkles,
   Star,
   Ticket,
+  Trophy,
   Users,
   X,
 } from 'lucide-react';
+import {
+  getCategoryGroupMeta,
+  isFestivalEvent,
+  isTournamentEvent,
+  resolveEffectiveGroup,
+} from '../utils/categoryMeta';
 import { useApp } from '../context/AppContext';
 import { buildDefaultRulesForEvent } from '../data/catalog';
+import { DEMO_EVENTS, DEMO_TICKET_TYPES } from '../data/demoCatalog';
 import { convertUsdToCurrency, formatCurrencyValue, t } from '../i18n/translations';
 import {
   db,
@@ -41,9 +49,16 @@ import {
   completeBookingTransaction,
   reportReview,
   submitVerifiedReview,
+  subscribeTournamentMatches,
   validateCouponCode,
 } from '../services/firestoreService';
-import type { CouponRecord, PaymentProviderId, ReviewRecord, TicketRecord } from '../types/models';
+import type {
+  CouponRecord,
+  PaymentProviderId,
+  ReviewRecord,
+  TicketRecord,
+  TournamentMatch,
+} from '../types/models';
 import { buildRulesSummaryText, downloadTicketPdf, generateQrDataUrl } from '../utils/pdfTicket';
 import {
   validateCouponCodeInput,
@@ -52,6 +67,7 @@ import {
   validateSellerCodeInput,
 } from '../utils/formValidation';
 import { EventRulesSection } from './EventRulesSection';
+import { FormattedDescription, stripMarkdownSymbols } from './FormattedDescription';
 import {
   FieldErrorText,
   FieldStatusIcon,
@@ -85,6 +101,9 @@ export function EventDetailView() {
     eventRules,
     selectedEventId,
     setActiveView,
+    openTournamentRegistration,
+    catalogReady,
+    catalogError,
     firebaseUser,
     profile,
     selectedCurrency,
@@ -95,8 +114,21 @@ export function EventDetailView() {
     openScannerWithPayload,
   } = useApp();
 
-  const event = useMemo(() => events.find((e) => e.id === selectedEventId) || events[0], [events, selectedEventId]);
-  const eventTiers = useMemo(() => ticketTypes.filter((tItem) => tItem.eventId === event?.id), [ticketTypes, event?.id]);
+  const event = useMemo(() => {
+    if (selectedEventId) {
+      return (
+        events.find((e) => e.id === selectedEventId) ||
+        DEMO_EVENTS.find((e) => e.id === selectedEventId) ||
+        null
+      );
+    }
+    return events[0] || DEMO_EVENTS[0] || null;
+  }, [events, selectedEventId]);
+  const eventTiers = useMemo(() => {
+    if (!event) return [];
+    const source = event.isDemo ? DEMO_TICKET_TYPES : ticketTypes;
+    return source.filter((tItem) => tItem.eventId === event.id);
+  }, [ticketTypes, event]);
 
   const rawEventRules = useMemo(
     () => (event ? eventRules.filter((r) => r.eventId === event.id) : []),
@@ -148,6 +180,9 @@ export function EventDetailView() {
   const [checkoutError, setCheckoutError] = useState('');
   const [issuedTickets, setIssuedTickets] = useState<TicketRecord[]>([]);
   const [imgFailed, setImgFailed] = useState(false);
+  const [matches, setMatches] = useState<TournamentMatch[]>([]);
+  const [matchesLoading, setMatchesLoading] = useState(false);
+  const [matchesError, setMatchesError] = useState('');
 
   // Reset event-specific UI state when switching events
   useEffect(() => {
@@ -194,13 +229,40 @@ export function EventDetailView() {
       .catch(() => {});
   }, [event]);
 
-  // Fetch verified reviews for event
+  // Fetch verified reviews for live Firestore events only
   useEffect(() => {
-    if (!event) return;
+    if (!event || event.isDemo) {
+      setReviews([]);
+      return;
+    }
     const unsub = onSnapshot(
       query(collection(db, 'reviews'), where('eventId', '==', event.id), where('verifiedPurchase', '==', true)),
       (snap) => setReviews(snap.docs.map((d) => d.data() as ReviewRecord)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'reviews')
+    );
+    return () => unsub();
+  }, [event]);
+
+  // Subscribe to live structured tournament match schedule without manual refresh
+  useEffect(() => {
+    if (!event || event.isDemo || !isTournamentEvent(event)) {
+      setMatches([]);
+      setMatchesLoading(false);
+      setMatchesError('');
+      return;
+    }
+    setMatchesLoading(true);
+    setMatchesError('');
+    const unsub = subscribeTournamentMatches(
+      event.id,
+      (list) => {
+        setMatches(list);
+        setMatchesLoading(false);
+      },
+      (err) => {
+        setMatchesLoading(false);
+        setMatchesError(formatPermissionError(err, 'Unable to load match schedule.'));
+      }
     );
     return () => unsub();
   }, [event]);
@@ -227,26 +289,55 @@ export function EventDetailView() {
       .then((r) => r.json())
       .then((res) => {
         setCalcResult(res);
-        if (res.totalAmount === 0) {
-          setPaymentProvider('free');
-        } else if (paymentProvider === 'free') {
-          setPaymentProvider('test_mode');
-        }
+        setPaymentProvider((prev) => {
+          if (res.totalAmount === 0) return 'free';
+          return prev === 'free' ? 'test_mode' : prev;
+        });
       })
       .catch(() => {});
-  }, [event, selectedTier, quantity, appliedCoupon, commissionConfig, countries, sellerCodeInput, paymentProvider]);
+  }, [event, selectedTier, quantity, appliedCoupon, commissionConfig, countries, sellerCodeInput]);
+
+  if (!event && !catalogReady) {
+    return (
+      <div className="max-w-4xl mx-auto px-4 py-16 text-center space-y-3">
+        <div className="w-8 h-8 border-2 border-[#2563EB] border-t-transparent rounded-full animate-spin mx-auto" />
+        <p className="text-sm font-medium text-slate-600">Loading tournament and event details...</p>
+      </div>
+    );
+  }
 
   if (!event) {
     return (
-      <div className="max-w-4xl mx-auto px-4 py-12 text-center">
-        <p className="text-slate-600">Select an event from the marketplace.</p>
+      <div className="max-w-3xl mx-auto px-4 py-16 text-center space-y-4">
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 space-y-4">
+          <Trophy className="w-10 h-10 text-slate-400 mx-auto" />
+          <h1 className="font-display text-xl font-bold text-[#09142B]">Event or Tournament Not Found</h1>
+          <p className="text-sm text-slate-600">
+            {selectedEventId
+              ? `The requested listing (${selectedEventId}) is unavailable, unpublished, or removed.`
+              : 'Select an event or tournament from the marketplace to view full details.'}
+          </p>
+          {catalogError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 font-medium">
+              {catalogError}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setActiveView('explore')}
+            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            {t(language, 'backToMarketplace')}
+          </button>
+        </div>
       </div>
     );
   }
 
   const shareUrl = `${window.location.origin}/?event=${encodeURIComponent(event.id)}`;
   const shareTitle = `${event.title} — ${event.city}, ${event.country} (${event.eventDate})`;
-  const shareSummary = event.shortDescription || event.description.slice(0, 140);
+  const shareSummary = stripMarkdownSymbols(event.shortDescription || event.description).slice(0, 140);
   const shareBody = `${shareTitle}\n${shareSummary}\n${shareUrl}`;
 
   const socialShareLinks = [
@@ -290,6 +381,10 @@ export function EventDetailView() {
 
   const handleApplyCoupon = async () => {
     setCouponMessage('');
+    if (event.isDemo) {
+      setCouponMessage('DEMO preview listing — coupons apply to live published events.');
+      return;
+    }
     if (!couponInput.trim()) return;
     if (!firebaseUser) {
       setCouponMessage('Please sign in first to validate a coupon.');
@@ -312,6 +407,10 @@ export function EventDetailView() {
 
   const handleCheckout = async () => {
     setCheckoutError('');
+    if (event.isDemo) {
+      setCheckoutError('This is a DEMO sample listing. Checkout is enabled on live organizer-published events.');
+      return;
+    }
     if (!firebaseUser || !profile) {
       await signInWithGooglePopup();
       return;
@@ -498,6 +597,7 @@ export function EventDetailView() {
 
   const isBookingFormValid = Boolean(
     event &&
+      !event.isDemo &&
       event.status === 'published' &&
       selectedTier &&
       selectedTierRemaining > 0 &&
@@ -508,7 +608,7 @@ export function EventDetailView() {
   );
 
   const handleSubmitReview = async () => {
-    if (!firebaseUser || !profile || !reviewComment.trim() || !reviewCommentVal.valid) return;
+    if (event.isDemo || !firebaseUser || !profile || !reviewComment.trim() || !reviewCommentVal.valid) return;
     setReviewError('');
     try {
       await submitVerifiedReview({
@@ -532,14 +632,51 @@ export function EventDetailView() {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 pb-24 space-y-8">
-      <button
-        type="button"
-        onClick={() => setActiveView('explore')}
-        className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-[#09142B] cursor-pointer"
-      >
-        <ArrowLeft className="w-4 h-4" />
-        {t(language, 'backToMarketplace')}
-      </button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => setActiveView('explore')}
+          className="inline-flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-[#09142B] cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          {t(language, 'backToMarketplace')}
+        </button>
+      </div>
+
+      {catalogError && (
+        <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 font-medium">
+          {catalogError}
+        </div>
+      )}
+
+      {event.isDemo && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1 text-xs text-amber-950">
+            <div className="font-bold uppercase tracking-wide font-mono text-amber-800">
+              DEMO Sample Preview Listing
+            </div>
+            <p className="text-amber-900">
+              This is a clearly labeled DEMO preview showing the Global Ticket Pro format for {event.category}. Ticket sales and player registrations run exclusively on live organizer-published events.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveView('explore')}
+              className="px-3.5 py-2 text-xs font-semibold bg-white border border-amber-300 text-amber-950 rounded-lg hover:bg-amber-100 cursor-pointer whitespace-nowrap"
+            >
+              Browse Live Events
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('organizer')}
+              className="px-3.5 py-2 text-xs font-semibold bg-[#09142B] text-white rounded-lg hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            >
+              Host Real Event
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Left Column: Poster & Gallery, Description, Lineup, Highlights, Tiers, Rules, Contact, Reviews */}
@@ -599,7 +736,22 @@ export function EventDetailView() {
 
             <div className="p-6 sm:p-8 space-y-6">
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                <span className="font-semibold text-[#2563EB]">{event.categoryGroup}</span>
+                {event.isDemo && (
+                  <>
+                    <span className="font-mono font-bold text-amber-700">DEMO</span>
+                    <span aria-hidden="true">·</span>
+                  </>
+                )}
+                {(() => {
+                  const grpMeta = getCategoryGroupMeta(resolveEffectiveGroup(event));
+                  const GrpIcon = grpMeta.icon;
+                  return (
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#2563EB]">
+                      <GrpIcon className="w-3.5 h-3.5" />
+                      {grpMeta.label}
+                    </span>
+                  );
+                })()}
                 <span aria-hidden="true">·</span>
                 <span className="font-medium text-[#09142B]">{event.category}</span>
                 <span aria-hidden="true">·</span>
@@ -618,7 +770,7 @@ export function EventDetailView() {
                 </h1>
                 {event.shortDescription && (
                   <p className="text-sm sm:text-base text-slate-600 font-medium leading-relaxed">
-                    {event.shortDescription}
+                    {stripMarkdownSymbols(event.shortDescription)}
                   </p>
                 )}
               </div>
@@ -685,7 +837,7 @@ export function EventDetailView() {
                       {event.city}, {countryName}
                     </div>
                     <div className="text-xs text-slate-500 font-mono mt-0.5 tabular-nums">
-                      {(event.totalQuantity - event.soldQuantity).toLocaleString()} {t(language, 'ticketsLeft')}
+                      {Math.max(0, (event.totalQuantity ?? 0) - (event.soldQuantity ?? 0)).toLocaleString()} {t(language, 'ticketsLeft')}
                     </div>
                   </div>
                 </div>
@@ -718,8 +870,180 @@ export function EventDetailView() {
               {/* Full Event Information */}
               <div className="space-y-2.5">
                 <h2 className="font-display text-base font-bold text-[#09142B]">{t(language, 'fullEventInfo')}</h2>
-                <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-line">{event.description}</p>
+                <FormattedDescription text={event.description} />
               </div>
+
+              {/* Tournament Specifications (shown for tournaments) */}
+              {isTournamentEvent(event) && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-bold text-[#09142B] inline-flex items-center gap-2">
+                      <Trophy className="w-4 h-4 text-[#EAB308]" />
+                      {event.tournamentMeta?.tournamentName || 'Tournament Overview & Schedule'}
+                    </h2>
+                    {event.isDemo ? (
+                      <span className="text-xs font-mono font-semibold text-amber-800">
+                        DEMO Preview Only
+                      </span>
+                    ) : event.status === 'published' ? (
+                      <button
+                        type="button"
+                        onClick={() => openTournamentRegistration(event.id)}
+                        className="px-3.5 py-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 text-white rounded-lg cursor-pointer"
+                      >
+                        Register Player / Team
+                      </button>
+                    ) : (
+                      <span className="text-xs font-mono font-semibold text-slate-500 uppercase">
+                        Registration {event.status}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <span className="text-slate-500 block">Game / Sport</span>
+                      <span className="font-semibold text-[#09142B]">
+                        {event.tournamentMeta?.gameOrSport || event.category}
+                      </span>
+                    </div>
+                    {event.tournamentMeta?.prizePool && (
+                      <div>
+                        <span className="text-slate-500 block">Prize Pool</span>
+                        <span className="font-mono font-bold text-[#09142B]">{event.tournamentMeta.prizePool}</span>
+                      </div>
+                    )}
+                    {event.tournamentMeta?.registrationDeadline && (
+                      <div>
+                        <span className="text-slate-500 block">Registration Deadline</span>
+                        <span className="font-mono font-semibold text-[#09142B]">
+                          {event.tournamentMeta.registrationDeadline}
+                        </span>
+                      </div>
+                    )}
+                    {event.tournamentMeta?.entryFeeNote && (
+                      <div>
+                        <span className="text-slate-500 block">Registration & Entry Fees</span>
+                        <span className="font-semibold text-[#09142B]">{event.tournamentMeta.entryFeeNote}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Live Match Schedule */}
+                  <div className="text-xs border-t border-slate-200 pt-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#09142B]">Live Match Schedule</span>
+                      {matches.length > 0 && (
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {matches.length} {matches.length === 1 ? 'fixture' : 'fixtures'}
+                        </span>
+                      )}
+                    </div>
+                    {matchesLoading ? (
+                      <p className="text-slate-500">Loading match fixtures...</p>
+                    ) : matchesError ? (
+                      <p className="text-red-700 font-medium">{matchesError}</p>
+                    ) : matches.length > 0 ? (
+                      <div className="space-y-2">
+                        {matches.map((m) => (
+                          <div
+                            key={m.id}
+                            className="bg-white border border-slate-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <div className="space-y-0.5 min-w-0 flex-1">
+                              <div className="text-[11px] font-mono text-[#2563EB] font-semibold">
+                                {m.roundName} · Match #{m.matchNumber}
+                              </div>
+                              <div className="font-bold text-[#09142B] text-xs sm:text-sm break-words">
+                                {m.teamAName} <span className="text-slate-400 font-normal">vs</span> {m.teamBName}
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono break-words">
+                                {m.matchDate} · {m.matchTime} · {m.venue}
+                              </div>
+                              {m.scoreSummary && (
+                                <div className="text-[11px] font-semibold text-emerald-700 break-words">
+                                  Result: {m.scoreSummary}
+                                </div>
+                              )}
+                              {m.notes && <div className="text-[11px] text-slate-500 break-words">{m.notes}</div>}
+                            </div>
+                            <span
+                              className={`text-[11px] font-mono font-bold uppercase px-2 py-0.5 rounded border ${
+                                m.status === 'live'
+                                  ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                  : m.status === 'completed'
+                                    ? 'bg-slate-100 border-slate-300 text-slate-700'
+                                    : m.status === 'postponed'
+                                      ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                      : m.status === 'cancelled'
+                                        ? 'bg-red-50 border-red-200 text-red-700'
+                                        : 'bg-blue-50 border-blue-200 text-[#2563EB]'
+                              }`}
+                            >
+                              {m.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : event.tournamentMeta?.matchSchedule ? (
+                      <FormattedDescription text={event.tournamentMeta.matchSchedule} compact />
+                    ) : (
+                      <p className="text-slate-500">
+                        No matches scheduled yet. Live match fixtures will appear here automatically once published by the organizer.
+                      </p>
+                    )}
+                  </div>
+
+                  {event.tournamentMeta?.matchSchedule && matches.length > 0 && (
+                    <div className="text-xs border-t border-slate-200 pt-3">
+                      <span className="font-semibold text-[#09142B] block mb-1.5">Schedule Notes</span>
+                      <FormattedDescription text={event.tournamentMeta.matchSchedule} compact />
+                    </div>
+                  )}
+
+                  {event.tournamentMeta?.tournamentRulesSummary && (
+                    <div className="text-xs border-t border-slate-200 pt-3">
+                      <span className="font-semibold text-[#09142B] block mb-1.5">Tournament Format & Rules</span>
+                      <FormattedDescription text={event.tournamentMeta.tournamentRulesSummary} compact />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Festival Program (shown for festivals) */}
+              {isFestivalEvent(event) && (event.festivalMeta || (event.participatingTeams && event.participatingTeams.length > 0)) && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-bold text-[#09142B] inline-flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-[#2563EB]" />
+                      {event.festivalMeta?.festivalName || 'Festival Program & Performers'}
+                    </h2>
+                    {event.festivalMeta?.festivalType && (
+                      <span className="text-xs font-semibold text-[#2563EB]">{event.festivalMeta.festivalType}</span>
+                    )}
+                  </div>
+                  {event.festivalMeta?.performers && event.festivalMeta.performers.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-xs font-semibold text-[#09142B]">Featured Performers & Headliners</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {event.festivalMeta.performers.map((perf, idx) => (
+                          <div
+                            key={`${perf}_${idx}`}
+                            className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-[#09142B]"
+                          >
+                            {perf}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {event.festivalMeta?.scheduleSummary && (
+                    <div className="text-xs border-t border-slate-200 pt-3">
+                      <span className="font-semibold text-[#09142B] block mb-1.5">Festival Set Times & Stage Schedule</span>
+                      <FormattedDescription text={event.festivalMeta.scheduleSummary} compact />
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Participating Teams, Players & Lineup */}
               {event.participatingTeams && event.participatingTeams.length > 0 && (
@@ -863,7 +1187,7 @@ export function EventDetailView() {
               </div>
             </div>
 
-            {firebaseUser && (
+            {firebaseUser && !event.isDemo && (
               <div className="space-y-3 pb-4 border-b border-slate-100">
                 <div className="flex items-center gap-3">
                   <label className="text-xs font-medium text-slate-600">Rating:</label>
@@ -944,11 +1268,59 @@ export function EventDetailView() {
         {/* Right Column: Contiguous Purchase & Checkout Module */}
         <aside className="lg:col-span-5 lg:sticky lg:top-24 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-            <h2 className="font-display text-lg font-bold text-[#09142B]">Select Tickets</h2>
+            <h2 className="font-display text-lg font-bold text-[#09142B]">
+              {event.isDemo ? 'Sample Ticket Tiers (DEMO)' : 'Select Tickets'}
+            </h2>
             <span className="text-xs font-mono text-slate-500">Currency: {selectedCurrency}</span>
           </div>
 
-          {issuedTickets.length > 0 ? (
+          {event.isDemo ? (
+            <div className="space-y-4">
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
+                <div className="font-bold">DEMO Preview Only</div>
+                <p>
+                  These sample ticket tiers demonstrate converted pricing in {selectedCurrency}. Checkout, QR generation, and gate passes are enabled for live organizer-published events.
+                </p>
+              </div>
+              <div className="space-y-2.5">
+                {eventTiers.map((tier) => (
+                  <div
+                    key={tier.id}
+                    className="w-full text-start p-3.5 rounded-lg border border-slate-200 bg-slate-50/70"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-sm text-[#09142B]">{tier.name}</span>
+                      <span className="font-mono tabular-nums text-sm font-bold text-[#09142B]">
+                        {tier.price === 0
+                          ? t(language, 'freeEntry')
+                          : formatCurrencyValue(tier.price, selectedCurrency, currencies)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-slate-500 mt-1">
+                      <span className="truncate max-w-[210px]">{tier.perks || 'Standard event entry'}</span>
+                      <span className="font-mono tabular-nums">{tier.quantity.toLocaleString()} sample cap</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('explore')}
+                  className="py-2.5 px-3 text-xs font-semibold border border-slate-200 text-[#09142B] rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Browse Live Events
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('organizer')}
+                  className="py-2.5 px-3 text-xs font-semibold bg-[#2563EB] text-white rounded-lg hover:bg-blue-700 cursor-pointer"
+                >
+                  Host Real Event
+                </button>
+              </div>
+            </div>
+          ) : issuedTickets.length > 0 ? (
             <div className="space-y-4 bg-emerald-50 border border-emerald-200 rounded-xl p-5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
