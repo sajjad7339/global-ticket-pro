@@ -128,7 +128,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cat <<'EOF' > "${RUNNER_TEMP}/docker-smoke.mjs"
+          npm install --prefix backend --no-audit --no-fund
+          cat <<'EOF' > "${GITHUB_WORKSPACE}/backend/docker-smoke.mjs"
           import assert from 'node:assert/strict';
           import { execFileSync } from 'node:child_process';
           import { deleteApp, initializeApp } from 'firebase-admin/app';
@@ -341,7 +342,7 @@ jobs:
           EOF
 
           npx -y firebase-tools emulators:exec --only firestore,auth --project reference-cipher-6g33w \
-            "node \"${RUNNER_TEMP}/docker-smoke.mjs\""
+           "node \"${GITHUB_WORKSPACE}/backend/docker-smoke.mjs\""
 
       - name: Ensure CI Docker container cleanup
         if: always()
