@@ -16,6 +16,7 @@ import {
   collection,
   connectFirestoreEmulator,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -50,6 +51,8 @@ const DRAFT_EVENT_ID = 'evt_draft_tournament_2';
 const STANDARD_EVENT_ID = 'evt_standard_concert_3';
 const CANCELLED_EVENT_ID = 'evt_cancelled_4';
 const EIGHT_TEAM_EVENT_ID = 'evt_8team_cup_5';
+const FULL_LEGACY_EVENT_ID = 'evt_legacy_full_40k';
+const LEGACY_FESTIVAL_EVENT_ID = 'evt_legacy_festival_upgrade';
 const MATCH_1_ID = 'mch_0c424aee92df43';
 
 const ORGANIZER_UID = 'org_faisalabad_1';
@@ -60,6 +63,7 @@ const UNVERIFIED_ORG_UID = 'org_unverified_5';
 const SUPER_ADMIN_UID = 'super_admin_6';
 const SUSPENDED_BOOTSTRAP_UID = 'bootstrap_suspended_7';
 const REVOKED_ORG_UID = 'org_revoked_8';
+const REAL_SUPER_ADMIN_UID = 'ty6YlV721BeiPvMafoULTUq5oDS2';
 
 function emulatorRequired() {
   if (!process.env.FIRESTORE_EMULATOR_HOST || !process.env.FIREBASE_AUTH_EMULATOR_HOST) {
@@ -309,6 +313,102 @@ test('Phase 2 Dedicated Backend + Official Firestore/Auth Emulators Security & W
       uid: SUPER_ADMIN_UID,
       email: 'superadmin@example.com',
       grantedAt: nowIso,
+    }),
+    writeNamed('users', REAL_SUPER_ADMIN_UID, {
+      uid: REAL_SUPER_ADMIN_UID,
+      fullName: 'Global Ticket Pro Super Admin',
+      email: BOOTSTRAP_ADMIN_EMAIL,
+      country: 'PK',
+      language: 'en',
+      currency: 'PKR',
+      role: 'super_admin',
+      status: 'active',
+      kycStatus: 'verified',
+      acceptedTerms: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }),
+    writeNamed('events', FULL_LEGACY_EVENT_ID, {
+      id: FULL_LEGACY_EVENT_ID,
+      organizerId: REAL_SUPER_ADMIN_UID,
+      organizerName: 'Mubashar Sound & Electronics',
+      title: 'Faisalabad International Cricket Tournament 2027',
+      shortDescription: 'International T20 championship held at Iqbal Stadium Faisalabad.',
+      categoryGroup: 'SPORTS',
+      category: 'Cricket',
+      eventFormat: 'tournament',
+      tournamentMeta: {
+        tournamentName: 'Faisalabad International T20 2027',
+        gameOrSport: 'Cricket',
+        registrationDeadline: '2027-02-01',
+        matchSchedule: 'Group stage Feb 15-20, Semi-Finals Feb 22, Final Feb 25.',
+        tournamentRulesSummary: 'ICC T20 rules apply. 16 players per squad.',
+        prizePool: 'PKR 5,000,000',
+        entryFeeNote: 'Team registration fee covers all group fixtures.',
+      },
+      description: 'Full 40-key production-shaped tournament event used to verify expression-limit safety.',
+      posterUrl: 'https://example.com/posters/fsd-2027.jpg',
+      galleryUrls: ['https://example.com/gallery/1.jpg'],
+      participatingTeams: ['faisalabad tigers', 'faisalabad shaheen'],
+      highlights: ['Floodlit matches', 'Live broadcast'],
+      country: 'PK',
+      city: 'Faisalabad',
+      venue: 'Faisalabad Cricket Ground',
+      eventDate: '2027-02-15',
+      eventTime: '15:00',
+      doorsOpenTime: '13:30',
+      saleStartDate: '2026-12-01',
+      saleEndDate: '2027-02-15',
+      baseCurrency: 'PKR',
+      basePrice: 500,
+      totalQuantity: 1000,
+      soldQuantity: 10,
+      status: 'published',
+      featured: false,
+      trending: false,
+      refundPolicy: 'moderate',
+      minimumAge: 12,
+      ageRestrictionNote: 'Children under 12 must be accompanied by an adult.',
+      contactEmail: 'support@globalticketpro.example',
+      contactPhone: '+923001234567',
+      contactWebsite: 'https://globalticketpro.example',
+      taxRatePct: 5,
+      licenseCode: 'LIC-FSD-2027-01',
+      ratingAvg: 4.5,
+      reviewCount: 12,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }),
+    writeNamed('events', LEGACY_FESTIVAL_EVENT_ID, {
+      id: LEGACY_FESTIVAL_EVENT_ID,
+      organizerId: REAL_SUPER_ADMIN_UID,
+      organizerName: 'Mubashar Sound & Electronics',
+      title: 'Legacy Misclassified Festival Event',
+      categoryGroup: 'SPORTS',
+      category: 'Cricket',
+      eventFormat: 'festival',
+      festivalMeta: {
+        festivalName: 'Legacy Festival Meta',
+        festivalType: 'Music',
+        performers: ['Band A'],
+        scheduleSummary: 'To be deleted during legacy tournament upgrade.',
+      },
+      description: 'Event shaped for legacy festivalMeta deleteField() upgrade verification.',
+      country: 'PK',
+      city: 'Faisalabad',
+      venue: 'Faisalabad Cricket Ground',
+      eventDate: '2027-02-15',
+      eventTime: '15:00',
+      saleStartDate: '2026-12-01',
+      saleEndDate: '2027-02-15',
+      baseCurrency: 'PKR',
+      basePrice: 500,
+      totalQuantity: 500,
+      soldQuantity: 0,
+      status: 'published',
+      refundPolicy: 'moderate',
+      createdAt: nowIso,
+      updatedAt: nowIso,
     }),
     writeNamed('users', SUSPENDED_BOOTSTRAP_UID, {
       uid: SUSPENDED_BOOTSTRAP_UID,
@@ -1498,5 +1598,228 @@ test('Phase 2 Dedicated Backend + Official Firestore/Auth Emulators Security & W
       }
       fs.rmSync(stageDir, { recursive: true, force: true });
     }
+  });
+
+  await t.test('Event update rules enforce 40-key Super Admin edits, organizer limits, unauthorized blocks, immutable & shadow fields', async () => {
+    // Replace SUSPENDED_BOOTSTRAP_UID with REAL_SUPER_ADMIN_UID in Auth Emulator (unique email constraint)
+    await getAdminAuth().deleteUser(SUSPENDED_BOOTSTRAP_UID);
+    const realSuperAdminSession = await createEmulatorUserSession(
+      REAL_SUPER_ADMIN_UID,
+      BOOTSTRAP_ADMIN_EMAIL,
+      true
+    );
+
+    const [realAdminClient, rivalClient, suspendedClient, unverifiedClient] = await Promise.all([
+      createNamedClientDb('client-real-super-admin', realSuperAdminSession.customToken),
+      createNamedClientDb('client-rival-org', rivalSession.customToken),
+      createNamedClientDb('client-suspended-org', suspendedSession.customToken),
+      createNamedClientDb('client-unverified-org', unverifiedSession.customToken),
+    ]);
+    clientCleanups.push(
+      realAdminClient.cleanup,
+      rivalClient.cleanup,
+      suspendedClient.cleanup,
+      unverifiedClient.cleanup
+    );
+
+    const realAdminDb = realAdminClient.db;
+    const nonBootAdminDb = adminNamedClient.db;
+    const orgDb = orgNamedClient.db;
+    const playerDb = playerNamedClient.db;
+    const rivalDb = rivalClient.db;
+    const suspendedDb = suspendedClient.db;
+    const unverifiedDb = unverifiedClient.db;
+
+    const fullEventRef = (dbInstance) => doc(dbInstance, 'events', FULL_LEGACY_EVENT_ID);
+    const orgEventRef = (dbInstance) => doc(dbInstance, 'events', EVENT_ID);
+    const festivalUpgradeRef = (dbInstance) => doc(dbInstance, 'events', LEGACY_FESTIVAL_EVENT_ID);
+
+    // 1. Real Super Admin (ty6YlV721BeiPvMafoULTUq5oDS2 / www.mabsharsound@gmail.com) on 40-key event
+    await assertSucceeds(
+      updateDoc(fullEventRef(realAdminDb), { status: 'paused', updatedAt: '2026-12-17T01:00:00.000Z' })
+    );
+    await assertSucceeds(
+      updateDoc(fullEventRef(realAdminDb), {
+        status: 'published',
+        featured: true,
+        trending: true,
+        organizerName: 'Mubashar Sound & Electronics (Verified)',
+        updatedAt: '2026-12-17T01:01:00.000Z',
+      })
+    );
+    // Full multi-field Admin Edit including all 7 tournamentMeta subkeys
+    await assertSucceeds(
+      updateDoc(fullEventRef(realAdminDb), {
+        title: 'Faisalabad International Cricket Tournament 2027 - Updated',
+        shortDescription: 'Updated official international T20 championship.',
+        description: 'Updated full description verified under the 1,000-expression Firestore rules limit.',
+        venue: 'Iqbal Stadium Faisalabad',
+        city: 'Faisalabad',
+        country: 'PK',
+        eventDate: '2027-02-16',
+        eventTime: '16:00',
+        doorsOpenTime: '14:00',
+        saleStartDate: '2026-12-02',
+        saleEndDate: '2027-02-16',
+        baseCurrency: 'PKR',
+        basePrice: 750,
+        totalQuantity: 1200,
+        refundPolicy: 'flexible',
+        minimumAge: 10,
+        ageRestrictionNote: 'Updated age restriction note.',
+        contactEmail: 'admin@globalticketpro.example',
+        contactPhone: '+923009876543',
+        contactWebsite: 'https://globalticketpro.example/fsd2027',
+        taxRatePct: 7,
+        licenseCode: 'LIC-FSD-2027-02',
+        posterUrl: 'https://example.com/posters/fsd-2027-v2.jpg',
+        galleryUrls: ['https://example.com/gallery/2.jpg'],
+        participatingTeams: ['faisalabad tigers', 'faisalabad shaheen', 'lahore lions'],
+        highlights: ['Floodlit matches', 'Live HD stream', 'VIP Lounge'],
+        tournamentMeta: {
+          tournamentName: 'Faisalabad International T20 2027',
+          gameOrSport: 'Cricket',
+          registrationDeadline: '2027-02-05',
+          matchSchedule: 'Updated schedule: Feb 16-26, 2027.',
+          tournamentRulesSummary: 'Updated ICC T20 rules summary.',
+          prizePool: 'PKR 6,000,000',
+          entryFeeNote: 'Includes practice kit and match passes.',
+        },
+        updatedAt: '2026-12-17T01:02:00.000Z',
+      })
+    );
+    // Legacy festivalMeta deleteField() upgrade succeeds
+    await assertSucceeds(
+      updateDoc(festivalUpgradeRef(realAdminDb), {
+        eventFormat: 'tournament',
+        festivalMeta: deleteField(),
+        updatedAt: '2026-12-17T01:03:00.000Z',
+      })
+    );
+    // Super Admin audit_logs for event actions succeed
+    for (const [logId, action] of [
+      ['log_sa_status_1', 'ADMIN_EVENT_STATUS'],
+      ['log_sa_edit_1', 'ADMIN_EVENT_EDIT'],
+      ['log_sa_fix_1', 'ADMIN_FIX_FAISALABAD_EVENT'],
+    ]) {
+      await assertSucceeds(
+        setDoc(doc(realAdminDb, 'audit_logs', logId), {
+          id: logId,
+          actorUid: REAL_SUPER_ADMIN_UID,
+          action,
+          targetCollection: 'events',
+          targetId: FULL_LEGACY_EVENT_ID,
+          severity: 'info',
+          details: `Verified ${action} on ${FULL_LEGACY_EVENT_ID}`,
+          createdAt: nowIso,
+        })
+      );
+    }
+
+    // 2. Non-bootstrap Super Admin (exercises isEventNonBootUpdate) on 40-key event
+    await assertSucceeds(
+      updateDoc(fullEventRef(nonBootAdminDb), {
+        status: 'paused',
+        featured: false,
+        updatedAt: '2026-12-17T01:04:00.000Z',
+      })
+    );
+    await assertSucceeds(
+      updateDoc(fullEventRef(nonBootAdminDb), {
+        status: 'published',
+        updatedAt: '2026-12-17T01:05:00.000Z',
+      })
+    );
+
+    // 3. Approved Organizer owner: allowed edits succeed; restricted admin-only fields fail
+    await assertSucceeds(
+      updateDoc(orgEventRef(orgDb), {
+        venue: 'Iqbal Stadium Main Ground',
+        updatedAt: '2026-12-17T01:06:00.000Z',
+      })
+    );
+    for (const restrictedPatch of [
+      { organizerName: 'Spoofed Org Name', updatedAt: '2026-12-17T01:07:00.000Z' },
+      { featured: true, updatedAt: '2026-12-17T01:07:00.000Z' },
+      { trending: true, updatedAt: '2026-12-17T01:07:00.000Z' },
+      { soldQuantity: 5, updatedAt: '2026-12-17T01:07:00.000Z' },
+      { ratingAvg: 5, updatedAt: '2026-12-17T01:07:00.000Z' },
+      { reviewCount: 99, updatedAt: '2026-12-17T01:07:00.000Z' },
+    ]) {
+      await assertFails(updateDoc(orgEventRef(orgDb), restrictedPatch));
+    }
+
+    // 4. Unauthorized actors strictly denied
+    await assertFails(
+      updateDoc(fullEventRef(playerDb), { title: 'Player Hacked Title', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(rivalDb), { status: 'cancelled', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(orgEventRef(rivalDb), { status: 'cancelled', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(suspendedDb), { status: 'cancelled', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(unverifiedDb), { status: 'paused', updatedAt: nowIso })
+    );
+    await assertFails(
+      setDoc(doc(unverifiedDb, 'audit_logs', 'log_unverified_denied'), {
+        id: 'log_unverified_denied',
+        actorUid: UNVERIFIED_ORG_UID,
+        action: 'ADMIN_EVENT_STATUS',
+        targetCollection: 'events',
+        targetId: FULL_LEGACY_EVENT_ID,
+        severity: 'info',
+        createdAt: nowIso,
+      })
+    );
+
+    // 5. Immutable field protection (even for Super Admin)
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { id: 'evt_tampered_id', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { organizerId: RIVAL_ORGANIZER_UID, updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { createdAt: '2025-01-01T00:00:00.000Z', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { createdAt: deleteField(), updatedAt: nowIso })
+    );
+
+    // 6. Shadow / unknown field protection (even for Super Admin)
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { isDemo: true, updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { shadowRole: 'root', updatedAt: nowIso })
+    );
+
+    // 7. Schema validation & mutual-exclusivity protection (even for Super Admin)
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), {
+        festivalMeta: { festivalName: 'Should Fail Because tournamentMeta Exists' },
+        updatedAt: nowIso,
+      })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { soldQuantity: 99999, updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { status: 'hacked_status', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { minimumAge: 150, updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { title: 'ab', updatedAt: nowIso })
+    );
+    await assertFails(
+      updateDoc(fullEventRef(realAdminDb), { title: deleteField(), updatedAt: nowIso })
+    );
   });
 });
