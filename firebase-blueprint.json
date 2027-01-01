@@ -110,6 +110,58 @@
       },
       "required": ["id", "userId", "eventId", "gamerOrPlayerTag", "country", "entryFeePaid", "status", "createdAt", "updatedAt"]
     },
+    "TournamentTeam": {
+      "title": "TournamentTeam",
+      "description": "Structured team registration with captain contact details, squad roster, and approval status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "teamKey": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "captainName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "captainTag": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "contactEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "contactPhone": { "type": "string", "minLength": 7, "maxLength": 32 },
+        "division": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "players": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "checked_in"] },
+        "matchSlot": { "type": "string", "maxLength": 120 },
+        "reviewNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "eventId", "organizerId", "teamName", "teamKey", "captainName", "captainTag", "contactEmail", "contactPhone", "division", "country", "players", "status", "createdAt", "updatedAt"]
+    },
+    "TournamentMatch": {
+      "title": "TournamentMatch",
+      "description": "Structured match fixture for a tournament event with teams, date, time, venue, and status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roundName": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "matchNumber": { "type": "number" },
+        "teamAId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "teamAName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "teamBId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "teamBName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "matchDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "matchTime": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$" },
+        "venue": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["scheduled", "live", "completed", "postponed", "cancelled"] },
+        "scoreSummary": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventId", "organizerId", "roundName", "matchNumber", "teamAId", "teamAName", "teamBId", "teamBName", "matchDate", "matchTime", "venue", "status", "createdAt", "updatedAt"]
+    },
     "Event": {
       "title": "Event",
       "description": "International event or tournament listing with inventory and lifecycle status.",
@@ -120,8 +172,11 @@
         "organizerName": { "type": "string", "minLength": 1, "maxLength": 140 },
         "title": { "type": "string", "minLength": 3, "maxLength": 160 },
         "shortDescription": { "type": "string", "maxLength": 320 },
-        "categoryGroup": { "type": "string", "enum": ["SPORTS", "GAMING", "OTHER"] },
+        "categoryGroup": { "type": "string", "enum": ["SPORTS", "GAMING", "MUSIC_FESTIVALS", "CULTURAL_RELIGIOUS", "FOOD_LIFESTYLE", "ENTERTAINMENT", "BUSINESS_EDUCATION", "OTHER"] },
         "category": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "eventFormat": { "type": "string", "enum": ["standard", "tournament", "festival"] },
+        "tournamentMeta": { "type": "object" },
+        "festivalMeta": { "type": "object" },
         "description": { "type": "string", "minLength": 10, "maxLength": 4000 },
         "posterUrl": { "type": "string", "maxLength": 1000 },
         "galleryUrls": { "type": "array" },
@@ -185,7 +240,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "group": { "type": "string", "enum": ["SPORTS", "GAMING", "OTHER"] },
+        "group": { "type": "string", "enum": ["SPORTS", "GAMING", "MUSIC_FESTIVALS", "CULTURAL_RELIGIOUS", "FOOD_LIFESTYLE", "ENTERTAINMENT", "BUSINESS_EDUCATION", "OTHER"] },
         "name": { "type": "string", "minLength": 2, "maxLength": 64 },
         "active": { "type": "boolean" }
       },
@@ -463,6 +518,20 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "actorUid", "action", "targetCollection", "targetId", "severity", "createdAt"]
+    },
+    "SystemMeta": {
+      "title": "SystemMeta",
+      "description": "Platform initialization sentinel metadata managed exclusively by verified Super Admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "initialized": { "type": "boolean" },
+        "initializedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "seededEventsCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "initialized", "initializedBy", "version", "seededEventsCount", "updatedAt"]
     }
   },
   "firestore": {
@@ -489,6 +558,14 @@
     "/players/{playerId}": {
       "schema": { "$ref": "#/entities/Player" },
       "description": "Tournament player and team registrations."
+    },
+    "/tournament_teams/{teamId}": {
+      "schema": { "$ref": "#/entities/TournamentTeam" },
+      "description": "Structured team registrations with captain details, rosters, and organizer approval status."
+    },
+    "/tournament_matches/{matchId}": {
+      "schema": { "$ref": "#/entities/TournamentMatch" },
+      "description": "Tournament match schedules and fixtures."
     },
     "/events/{eventId}": {
       "schema": { "$ref": "#/entities/Event" },
@@ -557,6 +634,10 @@
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Security and financial audit logs."
+    },
+    "/system_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/SystemMeta" },
+      "description": "Super Admin catalog initialization sentinel metadata."
     }
   }
 }

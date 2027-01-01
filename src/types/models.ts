@@ -1,6 +1,34 @@
 export type LanguageCode = 'en' | 'ur' | 'ar' | 'es' | 'fr' | 'de' | 'zh' | 'hi' | 'pt';
 export type UserRole = 'customer' | 'organizer' | 'seller' | 'player' | 'super_admin';
-export type CategoryGroup = 'SPORTS' | 'GAMING' | 'OTHER';
+export type CategoryGroup =
+  | 'SPORTS'
+  | 'GAMING'
+  | 'MUSIC_FESTIVALS'
+  | 'CULTURAL_RELIGIOUS'
+  | 'FOOD_LIFESTYLE'
+  | 'ENTERTAINMENT'
+  | 'BUSINESS_EDUCATION'
+  | 'OTHER';
+
+export type EventFormat = 'standard' | 'tournament' | 'festival';
+
+export interface TournamentMeta {
+  tournamentName?: string;
+  gameOrSport?: string;
+  registrationDeadline?: string;
+  matchSchedule?: string;
+  tournamentRulesSummary?: string;
+  prizePool?: string;
+  entryFeeNote?: string;
+}
+
+export interface FestivalMeta {
+  festivalName?: string;
+  festivalType?: string;
+  performers?: string[];
+  scheduleSummary?: string;
+}
+
 export type TicketTierName =
   | 'General Admission'
   | 'VIP'
@@ -87,6 +115,143 @@ export interface PlayerRegistration {
   updatedAt: string;
 }
 
+export type TournamentTeamStatus = 'pending' | 'approved' | 'rejected' | 'checked_in';
+
+export interface TournamentTeamRegistration {
+  id: string;
+  userId: string;
+  eventId: string;
+  organizerId: string;
+  teamName: string;
+  teamKey: string;
+  captainName: string;
+  captainTag: string;
+  contactEmail: string;
+  contactPhone: string;
+  division: string;
+  country: string;
+  players: string[];
+  notes?: string;
+  status: TournamentTeamStatus;
+  matchSlot?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TournamentMatchStatus = 'scheduled' | 'live' | 'completed' | 'postponed' | 'cancelled';
+
+export interface TournamentMatch {
+  id: string;
+  eventId: string;
+  organizerId: string;
+  roundName: string;
+  matchNumber: number;
+  teamAId: string;
+  teamAName: string;
+  teamBId: string;
+  teamBName: string;
+  matchDate: string;
+  matchTime: string;
+  venue: string;
+  status: TournamentMatchStatus;
+  scoreSummary?: string;
+  notes?: string;
+  bracketSlotId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TournamentBracketConfigRecord {
+  id: string;
+  eventId: string;
+  organizerId: string;
+  bracketSize: 4 | 8 | 16 | 32;
+}
+
+export interface TournamentAdvancementRecord {
+  id: string;
+  eventId: string;
+  organizerId: string;
+  bracketSize: 4 | 8 | 16 | 32;
+  sourceMatchId: string;
+  sourceMatchNumber: number;
+  sourceRoundName: string;
+  sourceStage: string;
+  sourceSlotNumber?: number | null;
+  targetStage: string;
+  targetSlotNumber: number;
+  targetSlotId: string;
+  targetSlotSide: 'A' | 'B';
+  nextDownstreamSlotId?: string | null;
+  nextDownstreamSlotSide?: 'A' | 'B' | null;
+  winnerSide: 'A' | 'B';
+  winnerTeamId: string;
+  winnerTeamName: string;
+  winnerTeamKey: string;
+  loserTeamName: string;
+  tieBreakerMethod: 'score' | 'super_over' | 'penalties' | 'explicit';
+  verifiedScoreSummary: string;
+  status: 'confirmed' | 'reversed';
+  reversalReason?: string;
+}
+
+export interface TournamentSlotClaimRecord {
+  id: string;
+  eventId: string;
+  organizerId: string;
+  targetSlotId: string;
+  targetStage: string;
+  targetSlotNumber: number;
+  targetSlotSide: 'A' | 'B';
+  status: 'claimed' | 'released';
+  advancementId: string;
+  sourceMatchId: string;
+  sourceMatchNumber: number;
+  teamId: string;
+  teamName: string;
+  teamKey: string;
+}
+
+export interface ConfirmWinnerAdvancementInput {
+  eventId: string;
+  sourceMatchId: string;
+  bracketSize: 4 | 8 | 16 | 32;
+  sourceSlotNumber?: number;
+  targetSlotId?: string;
+  targetSlotSide?: 'A' | 'B';
+  expectedWinnerTeamName?: string;
+}
+
+export interface ConfirmWinnerAdvancementResponse {
+  advancementId: string;
+  slotClaimId: string;
+  eventId: string;
+  sourceMatchId: string;
+  bracketSize: 4 | 8 | 16 | 32;
+  sourceSlotNumber: number | null;
+  targetSlotId: string;
+  targetSlotSide: 'A' | 'B';
+  targetStage: string;
+  winnerTeamId: string;
+  winnerTeamName: string;
+  winnerTeamKey: string;
+  tieBreakerMethod: 'score' | 'super_over' | 'penalties' | 'explicit';
+  status: 'confirmed';
+}
+
+export interface ReverseWinnerAdvancementInput {
+  eventId: string;
+  sourceMatchId: string;
+  reason?: string;
+}
+
+export interface ReverseWinnerAdvancementResponse {
+  advancementId: string;
+  slotClaimId: string;
+  status: 'reversed';
+}
+
 export type EventRuleCategory =
   | 'refund_cancellation'
   | 'ticket_transfer'
@@ -119,6 +284,9 @@ export interface EventItem {
   shortDescription?: string;
   categoryGroup: CategoryGroup;
   category: string;
+  eventFormat?: EventFormat;
+  tournamentMeta?: TournamentMeta;
+  festivalMeta?: FestivalMeta;
   description: string;
   posterUrl?: string;
   galleryUrls?: string[];
@@ -139,6 +307,7 @@ export interface EventItem {
   status: 'draft' | 'published' | 'paused' | 'cancelled' | 'completed' | 'rejected';
   featured?: boolean;
   trending?: boolean;
+  isDemo?: boolean;
   refundPolicy: 'flexible' | 'moderate' | 'strict' | 'no_refund';
   minimumAge?: number;
   ageRestrictionNote?: string;

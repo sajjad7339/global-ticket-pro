@@ -14,36 +14,101 @@ export const EVENT_GALLERY_PRESETS = [
   { label: 'Stadium Night Arena', url: '/src/assets/images/hero_stadium_night_1795959371862.jpg' },
   { label: 'Cricket Floodlight Arena', url: '/src/assets/images/poster_cricket_clash_1795959371627.jpg' },
   { label: 'Football Championship Pitch', url: '/src/assets/images/poster_football_derby_1795959372028.jpg' },
+  { label: 'Boxing & MMA Fight Ring', url: '/src/assets/images/poster_mma_combat_arena_1796573667471.jpg' },
   { label: 'Esports Tournament Stage', url: '/src/assets/images/poster_esports_arena_1795959373820.jpg' },
   { label: 'Music Festival Sunset Stage', url: '/src/assets/images/poster_music_festival_1795959371418.jpg' },
+  { label: 'Sufi & Acoustic Courtyard Night', url: '/src/assets/images/poster_sufi_qawwali_1796573665658.jpg' },
+  { label: 'Cultural & Heritage Pavilion', url: '/src/assets/images/poster_cultural_heritage_1796573665591.jpg' },
+  { label: 'Food & BBQ Night Market', url: '/src/assets/images/poster_food_festival_1796573666065.jpg' },
+  { label: 'Theatre & Comedy Spotlight Stage', url: '/src/assets/images/poster_comedy_theatre_1796573665521.jpg' },
   { label: 'Global Summit Auditorium', url: '/src/assets/images/poster_tech_conference_1795959373362.jpg' },
+  { label: 'Auto Show & Art Exhibition Hall', url: '/src/assets/images/poster_auto_art_expo_1796573665369.jpg' },
 ];
 
 export const EVENT_CATEGORIES: { id: string; group: CategoryGroup; name: string }[] = [
   // SPORTS
   { id: 'cat_cricket', group: 'SPORTS', name: 'Cricket' },
   { id: 'cat_football', group: 'SPORTS', name: 'Football' },
-  { id: 'cat_basketball', group: 'SPORTS', name: 'Basketball' },
-  { id: 'cat_tennis', group: 'SPORTS', name: 'Tennis' },
-  { id: 'cat_kabaddi', group: 'SPORTS', name: 'Kabaddi' },
-  { id: 'cat_volleyball', group: 'SPORTS', name: 'Volleyball' },
   { id: 'cat_hockey', group: 'SPORTS', name: 'Hockey' },
+  { id: 'cat_tennis', group: 'SPORTS', name: 'Tennis' },
+  { id: 'cat_basketball', group: 'SPORTS', name: 'Basketball' },
+  { id: 'cat_volleyball', group: 'SPORTS', name: 'Volleyball' },
+  { id: 'cat_kabaddi', group: 'SPORTS', name: 'Kabaddi' },
+  { id: 'cat_badminton', group: 'SPORTS', name: 'Badminton' },
   { id: 'cat_boxing', group: 'SPORTS', name: 'Boxing' },
+  { id: 'cat_wrestling', group: 'SPORTS', name: 'Wrestling' },
+  { id: 'cat_mma', group: 'SPORTS', name: 'MMA' },
+  { id: 'cat_golf', group: 'SPORTS', name: 'Golf' },
   { id: 'cat_racing', group: 'SPORTS', name: 'Racing' },
-  // GAMING
+  { id: 'cat_athletics', group: 'SPORTS', name: 'Athletics' },
+  { id: 'cat_swimming', group: 'SPORTS', name: 'Swimming' },
+  { id: 'cat_rugby', group: 'SPORTS', name: 'Rugby' },
+  { id: 'cat_baseball', group: 'SPORTS', name: 'Baseball' },
+
+  // GAMING & ESPORTS
   { id: 'cat_pubg', group: 'GAMING', name: 'PUBG Mobile' },
   { id: 'cat_freefire', group: 'GAMING', name: 'Free Fire' },
   { id: 'cat_cod', group: 'GAMING', name: 'Call of Duty' },
   { id: 'cat_fortnite', group: 'GAMING', name: 'Fortnite' },
-  { id: 'cat_fc', group: 'GAMING', name: 'FIFA / EA Sports FC' },
-  { id: 'cat_esports', group: 'GAMING', name: 'Esports Tournaments' },
+  { id: 'cat_fifa', group: 'GAMING', name: 'FIFA' },
+  { id: 'cat_fc', group: 'GAMING', name: 'EA Sports FC' },
+  { id: 'cat_efootball', group: 'GAMING', name: 'eFootball' },
+  { id: 'cat_dota2', group: 'GAMING', name: 'Dota 2' },
+  { id: 'cat_cs2', group: 'GAMING', name: 'Counter-Strike 2' },
+  { id: 'cat_valorant', group: 'GAMING', name: 'Valorant' },
+  { id: 'cat_mlbb', group: 'GAMING', name: 'Mobile Legends' },
+  { id: 'cat_lol', group: 'GAMING', name: 'League of Legends' },
+  { id: 'cat_chess', group: 'GAMING', name: 'Chess' },
+  { id: 'cat_esports', group: 'GAMING', name: 'Other Gaming Competitions' },
+
+  // MUSIC & FESTIVALS
+  { id: 'cat_concerts', group: 'MUSIC_FESTIVALS', name: 'Music Concerts' },
+  { id: 'cat_festivals', group: 'MUSIC_FESTIVALS', name: 'Music Festivals' },
+  { id: 'cat_qawwali', group: 'MUSIC_FESTIVALS', name: 'Qawwali' },
+  { id: 'cat_naat', group: 'MUSIC_FESTIVALS', name: 'Naat' },
+  { id: 'cat_sufi', group: 'MUSIC_FESTIVALS', name: 'Sufi Music' },
+  { id: 'cat_classical', group: 'MUSIC_FESTIVALS', name: 'Classical Music' },
+  { id: 'cat_dj', group: 'MUSIC_FESTIVALS', name: 'DJ Shows' },
+  { id: 'cat_livebands', group: 'MUSIC_FESTIVALS', name: 'Live Bands' },
+
+  // CULTURAL & RELIGIOUS
+  { id: 'cat_cultural_fest', group: 'CULTURAL_RELIGIOUS', name: 'Cultural Festivals' },
+  { id: 'cat_eid_events', group: 'CULTURAL_RELIGIOUS', name: 'Eid Events' },
+  { id: 'cat_basant', group: 'CULTURAL_RELIGIOUS', name: 'Basant' },
+  { id: 'cat_heritage', group: 'CULTURAL_RELIGIOUS', name: 'Heritage Festivals' },
+  { id: 'cat_religious', group: 'CULTURAL_RELIGIOUS', name: 'Religious Gatherings' },
+  { id: 'cat_community_cel', group: 'CULTURAL_RELIGIOUS', name: 'Community Celebrations' },
+
+  // FOOD & LIFESTYLE
+  { id: 'cat_food_fest', group: 'FOOD_LIFESTYLE', name: 'Food Festivals' },
+  { id: 'cat_bbq_comp', group: 'FOOD_LIFESTYLE', name: 'BBQ Competitions' },
+  { id: 'cat_street_food', group: 'FOOD_LIFESTYLE', name: 'Street Food Events' },
+  { id: 'cat_fashion', group: 'FOOD_LIFESTYLE', name: 'Fashion Shows' },
+  { id: 'cat_lifestyle', group: 'FOOD_LIFESTYLE', name: 'Lifestyle Exhibitions' },
+
+  // ENTERTAINMENT
+  { id: 'cat_comedy', group: 'ENTERTAINMENT', name: 'Comedy Shows' },
+  { id: 'cat_theatre', group: 'ENTERTAINMENT', name: 'Theatre' },
+  { id: 'cat_magic', group: 'ENTERTAINMENT', name: 'Magic Shows' },
+  { id: 'cat_cinema', group: 'ENTERTAINMENT', name: 'Cinema Events' },
+  { id: 'cat_family', group: 'ENTERTAINMENT', name: 'Family Shows' },
+  { id: 'cat_family_festivals', group: 'ENTERTAINMENT', name: 'Family Festivals' },
+
+  // BUSINESS & EDUCATION
+  { id: 'cat_conferences', group: 'BUSINESS_EDUCATION', name: 'Technology Conferences' },
+  { id: 'cat_summits', group: 'BUSINESS_EDUCATION', name: 'Business Summits' },
+  { id: 'cat_startups', group: 'BUSINESS_EDUCATION', name: 'Startup Events' },
+  { id: 'cat_trade_expos', group: 'BUSINESS_EDUCATION', name: 'Trade Expos' },
+  { id: 'cat_seminars', group: 'BUSINESS_EDUCATION', name: 'Educational Seminars' },
+  { id: 'cat_workshops', group: 'BUSINESS_EDUCATION', name: 'Workshops' },
+  { id: 'cat_career_fairs', group: 'BUSINESS_EDUCATION', name: 'Career Fairs' },
+
   // OTHER
-  { id: 'cat_concerts', group: 'OTHER', name: 'Concerts' },
-  { id: 'cat_festivals', group: 'OTHER', name: 'Music Festivals' },
-  { id: 'cat_conferences', group: 'OTHER', name: 'Conferences' },
-  { id: 'cat_exhibitions', group: 'OTHER', name: 'Exhibitions' },
-  { id: 'cat_liveshows', group: 'OTHER', name: 'Live Shows' },
-  { id: 'cat_entertainment', group: 'OTHER', name: 'Entertainment Events' },
+  { id: 'cat_auto_shows', group: 'OTHER', name: 'Auto Shows' },
+  { id: 'cat_exhibitions', group: 'OTHER', name: 'Art Exhibitions' },
+  { id: 'cat_charity', group: 'OTHER', name: 'Charity Events' },
+  { id: 'cat_community', group: 'OTHER', name: 'Community Events' },
+  { id: 'cat_trade_fairs', group: 'OTHER', name: 'Trade Fairs' },
 ];
 
 export const DEFAULT_COUNTRIES: CountryConfig[] = [

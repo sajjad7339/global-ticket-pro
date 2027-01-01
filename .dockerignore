@@ -1,0 +1,56 @@
+# Dependencies & caches
+node_modules
+**/node_modules
+.npm
+.cache
+
+# VCS & local metadata
+.git
+.gitignore
+.aistudio
+
+# Build outputs & logs
+dist
+dist-backend
+build
+coverage
+*.log
+.DS_Store
+
+# Environment files & credentials (never copy into image)
+.env
+.env.*
+*service-account*
+*serviceAccount*
+*-adminsdk-*.json
+*credentials*
+*.pem
+*.key
+*.p12
+
+# Frontend-only & dev/test artifacts
+bun.lock
+tests
+firestore.rules
+firestore.phase2.rules
+firestore-rules-audit.json
+firebase.json
+firebase-blueprint.json
+firestore.indexes.json
+security_spec.md
+index.html
+server.ts
+vite.config.ts
+eslint.config.js
+metadata.json
+README.md
+src/assets
+src/components
+src/data
+src/i18n
+src/lib
+src/services
+src/App.tsx
+src/main.tsx
+src/index.css
+src/vite-env.d.ts

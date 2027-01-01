@@ -1,0 +1,68 @@
+name: Firestore Rules Emulator CI
+
+on:
+  push:
+    branches: [main, master, 'testing/**', 'fix/**', 'feat/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firestore-emulator-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firestore-emulator:
+    name: Firestore Phase 2 Rules & Emulator Test Suite (Java 21)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 for Firebase Emulators
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Verify Java version
+        run: java -version
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install root dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run static checks, unit tests, and frontend build
+        run: |
+          npm run lint
+          npx eslint .
+          npx tsx --test \
+            tests/dockerReadiness.test.mjs \
+            tests/matchScore.test.mjs \
+            tests/teamSlotStatus.test.mjs \
+            tests/tournamentBackendDomain.test.mjs \
+            tests/tournamentBracket.test.mjs \
+            tests/tournamentFrontendMigration.test.mjs \
+            tests/tournamentStandings.test.mjs
+          npm run build
+
+      - name: Build backend bundle and install isolated backend dependencies
+        run: |
+          npm run backend:build
+          npm --prefix backend ci --omit=dev --no-audit --no-fund
+
+      - name: Run Firestore & Auth Emulator test suite
+        run: |
+          npx -y firebase-tools emulators:exec \
+            --only firestore,auth \
+            --project reference-cipher-6g33w \
+            "npx tsx --test tests/firestore.phase2.emulator.test.mjs"

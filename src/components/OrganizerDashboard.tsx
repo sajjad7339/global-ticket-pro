@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -36,20 +36,27 @@ import {
   fetchUserDashboardData,
   inspectCurrentAccountDiagnostics,
   inviteSellerAccount,
+  LEGACY_FSD_EVENT_ID,
   reconcileOrganizerWallet,
   submitPayoutRequest,
+  subscribeAllTournamentMatches,
+  subscribeAllTournamentTeams,
+  subscribeOrganizerTournamentMatches,
+  subscribeOrganizerTournamentTeams,
   toggleCouponActive,
   updateEventDetails,
   updateEventRule,
   updateEventStatus,
   updatePlayerRegistrationStatus,
   updateTicketTypeInventory,
+  upgradeLegacyFsdEventIfNeeded,
   type AccountDiagnostics,
 } from '../services/firestoreService';
 import type {
   BookingRecord,
   CategoryGroup,
   CouponRecord,
+  EventFormat,
   EventItem,
   EventRule,
   EventRuleCategory,
@@ -59,10 +66,18 @@ import type {
   SellerProfile,
   TicketTierName,
   TicketType,
+  TournamentMatch,
+  TournamentTeamRegistration,
   WalletRecord,
 } from '../types/models';
+import {
+  CATEGORY_GROUP_META,
+  getDefaultPosterForCategory,
+  getSuggestedFormatForCategory,
+} from '../utils/categoryMeta';
 import { EventRulesSection } from './EventRulesSection';
 import { SalesReportPanel } from './SalesReportPanel';
+import { TournamentOpsPanel } from './TournamentOpsPanel';
 import {
   validateCouponCodeInput,
   validateEmail,
@@ -77,6 +92,7 @@ import {
   validateSaleEndDate,
   validateWebsiteUrl,
 } from '../utils/formValidation';
+import { stripMarkdownSymbols } from './FormattedDescription';
 import {
   FieldErrorText,
   FieldStatusIcon,
@@ -129,6 +145,7 @@ export function OrganizerDashboard() {
     language,
     setActiveView,
     openEventDetail,
+    triggerRefresh,
   } = useApp();
 
   const [tab, setTab] = useState<
@@ -140,6 +157,8 @@ export function OrganizerDashboard() {
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
   const [coupons, setCoupons] = useState<CouponRecord[]>([]);
   const [players, setPlayers] = useState<PlayerRegistration[]>([]);
+  const [tournamentTeams, setTournamentTeams] = useState<TournamentTeamRegistration[]>([]);
+  const [tournamentMatches, setTournamentMatches] = useState<TournamentMatch[]>([]);
   const [wallets, setWallets] = useState<WalletRecord[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
   const [statusMsg, setStatusMsg] = useState('');
@@ -158,17 +177,32 @@ export function OrganizerDashboard() {
         if (!byId.has(e.id)) byId.set(e.id, e);
       }
     }
-    return Array.from(byId.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return Array.from(byId.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   }, [events, catalogEvents, isAdmin]);
 
   // Edit Event Modal state (all Event Description fields)
   const [editingEvent, setEditingEvent] = useState<EventItem | null>(null);
+  const [upgradingFsd, setUpgradingFsd] = useState(false);
   const [editTitle, setEditTitle] = useState('');
+  const [editOrganizerName, setEditOrganizerName] = useState('');
   const [editShortDesc, setEditShortDesc] = useState('');
   const [editCategoryGroup, setEditCategoryGroup] = useState<CategoryGroup>('SPORTS');
   const [editCategory, setEditCategory] = useState('Cricket');
+  const [editEventFormat, setEditEventFormat] = useState<EventFormat>('standard');
+  const [editTournamentName, setEditTournamentName] = useState('');
+  const [editTournamentGame, setEditTournamentGame] = useState('');
+  const [editTournamentRegDeadline, setEditTournamentRegDeadline] = useState('');
+  const [editTournamentMatchSchedule, setEditTournamentMatchSchedule] = useState('');
+  const [editTournamentRulesSummary, setEditTournamentRulesSummary] = useState('');
+  const [editTournamentPrizePool, setEditTournamentPrizePool] = useState('');
+  const [editTournamentEntryFeeNote, setEditTournamentEntryFeeNote] = useState('');
+  const [editFestivalName, setEditFestivalName] = useState('');
+  const [editFestivalType, setEditFestivalType] = useState('');
+  const [editFestivalPerformers, setEditFestivalPerformers] = useState('');
+  const [editFestivalSchedule, setEditFestivalSchedule] = useState('');
   const [editPosterUrl, setEditPosterUrl] = useState('');
   const [editGalleryUrls, setEditGalleryUrls] = useState<string[]>([]);
+  const [editCountry, setEditCountry] = useState('');
   const [editCity, setEditCity] = useState('');
   const [editVenue, setEditVenue] = useState('');
   const [editDate, setEditDate] = useState('');
@@ -184,14 +218,28 @@ export function OrganizerDashboard() {
   const [editDesc, setEditDesc] = useState('');
   const [editPolicy, setEditPolicy] = useState<EventItem['refundPolicy']>('flexible');
 
-  // Create Event state (rich Event Description + Initial Rules)
+  // Create Event state (rich Event Description + Format + Initial Rules)
   const [title, setTitle] = useState('');
   const [shortDescription, setShortDescription] = useState('');
   const [categoryGroup, setCategoryGroup] = useState<CategoryGroup>('SPORTS');
   const [category, setCategory] = useState('Cricket');
+  const [eventFormat, setEventFormat] = useState<EventFormat>('tournament');
+  const [tournamentName, setTournamentName] = useState('');
+  const [tournamentGameOrSport, setTournamentGameOrSport] = useState('Cricket');
+  const [tournamentRegDeadline, setTournamentRegDeadline] = useState('');
+  const [tournamentMatchSchedule, setTournamentMatchSchedule] = useState('');
+  const [tournamentRulesSummary, setTournamentRulesSummary] = useState('');
+  const [tournamentPrizePool, setTournamentPrizePool] = useState('');
+  const [tournamentEntryFeeNote, setTournamentEntryFeeNote] = useState('');
+  const [festivalName, setFestivalName] = useState('');
+  const [festivalType, setFestivalType] = useState('');
+  const [festivalPerformersInput, setFestivalPerformersInput] = useState('');
+  const [festivalScheduleSummary, setFestivalScheduleSummary] = useState('');
   const [description, setDescription] = useState('');
-  const [country, setCountry] = useState('US');
-  const [city, setCity] = useState('New York');
+  const [country, setCountry] = useState('');
+  const [city, setCity] = useState('');
+  const countryTouchedRef = useRef(false);
+  const cityTouchedRef = useRef(false);
   const [venue, setVenue] = useState('');
   const [eventDate, setEventDate] = useState('2027-02-15');
   const [eventTime, setEventTime] = useState('19:00');
@@ -346,6 +394,28 @@ export function OrganizerDashboard() {
   }, [firebaseUser, profile]);
 
   useEffect(() => {
+    if (!firebaseUser) {
+      setTournamentTeams([]);
+      setTournamentMatches([]);
+      return;
+    }
+    const unsubTeams = isAdmin
+      ? subscribeAllTournamentTeams(setTournamentTeams, (err) => setErrorMsg(extractReadableError(err)))
+      : subscribeOrganizerTournamentTeams(firebaseUser.uid, setTournamentTeams, (err) =>
+          setErrorMsg(extractReadableError(err))
+        );
+    const unsubMatches = isAdmin
+      ? subscribeAllTournamentMatches(setTournamentMatches, (err) => setErrorMsg(extractReadableError(err)))
+      : subscribeOrganizerTournamentMatches(firebaseUser.uid, setTournamentMatches, (err) =>
+          setErrorMsg(extractReadableError(err))
+        );
+    return () => {
+      unsubTeams();
+      unsubMatches();
+    };
+  }, [firebaseUser, isAdmin]);
+
+  useEffect(() => {
     if (manageableEvents.length > 0 && !manageableEvents.some((e) => e.id === selectedRuleEventId)) {
       setSelectedRuleEventId(manageableEvents[0].id);
     }
@@ -410,6 +480,7 @@ export function OrganizerDashboard() {
   // Live Field Validators across Organizer Studio forms
   const createTitleVal = validateRequiredText(title, 'Event name', 3, 160);
   const createShortDescVal = validateOptionalText(shortDescription, 'Short tagline', 320, 2);
+  const createCountryVal = validateRequiredText(country, 'Country', 2, 10);
   const createCityVal = validateRequiredText(city, 'City', 2, 80);
   const createVenueVal = validateRequiredText(venue, 'Venue', 2, 160);
   const createEventDateVal = validateRequiredDate(eventDate, 'Event date');
@@ -428,6 +499,7 @@ export function OrganizerDashboard() {
   const isCreateEventValid =
     createTitleVal.valid &&
     createShortDescVal.valid &&
+    createCountryVal.valid &&
     createCityVal.valid &&
     createVenueVal.valid &&
     createEventDateVal.valid &&
@@ -485,7 +557,9 @@ export function OrganizerDashboard() {
   const isPayoutValid = Boolean(primaryWallet) && payoutAmountVal.valid && payoutDestVal.valid;
 
   const editTitleVal = validateRequiredText(editTitle, 'Event title', 3, 160);
+  const editOrganizerNameVal = validateRequiredText(editOrganizerName, 'Organizer name', 2, 140);
   const editShortDescVal = validateOptionalText(editShortDesc, 'Short description', 320, 2);
+  const editCountryVal = validateRequiredText(editCountry, 'Country', 2, 10);
   const editCityVal = validateRequiredText(editCity, 'City', 2, 80);
   const editVenueVal = validateRequiredText(editVenue, 'Venue', 2, 160);
   const editDateVal = validateRequiredDate(editDate, 'Event date');
@@ -497,7 +571,9 @@ export function OrganizerDashboard() {
   const editDescVal = validateRequiredText(editDesc, 'Full event description', 10, 4000);
   const isEditEventValid =
     editTitleVal.valid &&
+    (!isAdmin || editOrganizerNameVal.valid) &&
     editShortDescVal.valid &&
+    editCountryVal.valid &&
     editCityVal.valid &&
     editVenueVal.valid &&
     editDateVal.valid &&
@@ -531,6 +607,12 @@ export function OrganizerDashboard() {
 
     setPublishingEvent(true);
     try {
+      const parsedPerformers = parseCommaList(festivalPerformersInput, 30);
+      const mergedLineup =
+        eventFormat === 'festival' && participatingTeams.length === 0 && parsedPerformers.length > 0
+          ? parsedPerformers.slice(0, 24)
+          : participatingTeams;
+
       const eventId = await createEventWithTiers(
         {
           organizerId: firebaseUser.uid,
@@ -539,10 +621,34 @@ export function OrganizerDashboard() {
           shortDescription: shortDescription.trim().slice(0, 320),
           categoryGroup,
           category,
+          eventFormat,
+          ...(eventFormat === 'tournament'
+            ? {
+                tournamentMeta: {
+                  tournamentName: (tournamentName.trim() || cleanTitle).slice(0, 160),
+                  gameOrSport: (tournamentGameOrSport.trim() || category).slice(0, 80),
+                  registrationDeadline: tournamentRegDeadline.trim().slice(0, 40),
+                  matchSchedule: tournamentMatchSchedule.trim().slice(0, 1000),
+                  tournamentRulesSummary: tournamentRulesSummary.trim().slice(0, 1500),
+                  prizePool: tournamentPrizePool.trim().slice(0, 120),
+                  entryFeeNote: tournamentEntryFeeNote.trim().slice(0, 200),
+                },
+              }
+            : {}),
+          ...(eventFormat === 'festival'
+            ? {
+                festivalMeta: {
+                  festivalName: (festivalName.trim() || cleanTitle).slice(0, 160),
+                  festivalType: (festivalType.trim() || category).slice(0, 80),
+                  performers: parsedPerformers,
+                  scheduleSummary: festivalScheduleSummary.trim().slice(0, 1000),
+                },
+              }
+            : {}),
           description: cleanDesc,
           posterUrl,
           galleryUrls: gallery,
-          participatingTeams,
+          participatingTeams: mergedLineup,
           highlights,
           country,
           city: cleanCity,
@@ -588,9 +694,22 @@ export function OrganizerDashboard() {
       setTitle('');
       setShortDescription('');
       setDescription('');
+      setCountry('');
+      countryTouchedRef.current = false;
+      setCity('');
+      cityTouchedRef.current = false;
       setVenue('');
       setTeamsInput('');
       setHighlightsInput('');
+      setTournamentName('');
+      setTournamentMatchSchedule('');
+      setTournamentRulesSummary('');
+      setTournamentPrizePool('');
+      setTournamentEntryFeeNote('');
+      setFestivalName('');
+      setFestivalType('');
+      setFestivalPerformersInput('');
+      setFestivalScheduleSummary('');
       setTiers([
         { name: 'General Admission', price: 25, quantity: 500, perks: 'Standard Seated Entry' },
         { name: 'Free Entry', price: 0, quantity: 100, perks: 'Community Guest Pass' },
@@ -633,14 +752,57 @@ export function OrganizerDashboard() {
     }
   };
 
+  const handleUpgradeLegacyFsd = async () => {
+    setStatusMsg('');
+    setErrorMsg('');
+    setUpgradingFsd(true);
+    try {
+      const upgraded = await upgradeLegacyFsdEventIfNeeded({ quiet: false });
+      if (upgraded) {
+        setStatusMsg(
+          'Upgraded event to "Faisalabad International Cricket Tournament 2027" (Faisalabad, PK · Mubashar Sound & Electronics) while preserving inventory, bookings, and QR passes.'
+        );
+        triggerRefresh();
+      } else {
+        setStatusMsg('Event record is already upgraded.');
+      }
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(extractReadableError(err));
+    } finally {
+      setUpgradingFsd(false);
+    }
+  };
+
   const openEditModal = (evt: EventItem) => {
     setEditingEvent(evt);
     setEditTitle(evt.title);
+    setEditOrganizerName(evt.organizerName || '');
     setEditShortDesc(evt.shortDescription || '');
     setEditCategoryGroup(evt.categoryGroup);
     setEditCategory(evt.category);
+    setEditEventFormat(
+      evt.eventFormat ||
+        (evt.tournamentMeta
+          ? 'tournament'
+          : evt.festivalMeta
+            ? 'festival'
+            : getSuggestedFormatForCategory(evt.categoryGroup, evt.category))
+    );
+    setEditTournamentName(evt.tournamentMeta?.tournamentName || '');
+    setEditTournamentGame(evt.tournamentMeta?.gameOrSport || evt.category);
+    setEditTournamentRegDeadline(evt.tournamentMeta?.registrationDeadline || '');
+    setEditTournamentMatchSchedule(evt.tournamentMeta?.matchSchedule || '');
+    setEditTournamentRulesSummary(evt.tournamentMeta?.tournamentRulesSummary || '');
+    setEditTournamentPrizePool(evt.tournamentMeta?.prizePool || '');
+    setEditTournamentEntryFeeNote(evt.tournamentMeta?.entryFeeNote || '');
+    setEditFestivalName(evt.festivalMeta?.festivalName || '');
+    setEditFestivalType(evt.festivalMeta?.festivalType || '');
+    setEditFestivalPerformers((evt.festivalMeta?.performers || []).join(', '));
+    setEditFestivalSchedule(evt.festivalMeta?.scheduleSummary || '');
     setEditPosterUrl(evt.posterUrl || EVENT_GALLERY_PRESETS[0].url);
     setEditGalleryUrls(evt.galleryUrls || (evt.posterUrl ? [evt.posterUrl] : []));
+    setEditCountry(evt.country || 'US');
     setEditCity(evt.city);
     setEditVenue(evt.venue);
     setEditDate(evt.eventDate);
@@ -662,15 +824,46 @@ export function OrganizerDashboard() {
     if (!editingEvent || !isEditEventValid) return;
     setErrorMsg('');
     try {
+      const nextTaxRate =
+        countries.find((c) => c.id === editCountry)?.taxRatePct ?? editingEvent.taxRatePct ?? 0;
       await updateEventDetails(editingEvent.id, {
         title: editTitle.trim(),
+        ...(isAdmin && editOrganizerName.trim() && editOrganizerName.trim() !== editingEvent.organizerName
+          ? { organizerName: editOrganizerName.trim() }
+          : {}),
         shortDescription: editShortDesc.trim().slice(0, 320),
         categoryGroup: editCategoryGroup,
         category: editCategory,
+        eventFormat: editEventFormat,
+        ...(editEventFormat === 'tournament'
+          ? {
+              tournamentMeta: {
+                tournamentName: (editTournamentName.trim() || editTitle.trim()).slice(0, 160),
+                gameOrSport: (editTournamentGame.trim() || editCategory).slice(0, 80),
+                registrationDeadline: editTournamentRegDeadline.trim().slice(0, 40),
+                matchSchedule: editTournamentMatchSchedule.trim().slice(0, 1000),
+                tournamentRulesSummary: editTournamentRulesSummary.trim().slice(0, 1500),
+                prizePool: editTournamentPrizePool.trim().slice(0, 120),
+                entryFeeNote: editTournamentEntryFeeNote.trim().slice(0, 200),
+              },
+            }
+          : {}),
+        ...(editEventFormat === 'festival'
+          ? {
+              festivalMeta: {
+                festivalName: (editFestivalName.trim() || editTitle.trim()).slice(0, 160),
+                festivalType: (editFestivalType.trim() || editCategory).slice(0, 80),
+                performers: parseCommaList(editFestivalPerformers, 30),
+                scheduleSummary: editFestivalSchedule.trim().slice(0, 1000),
+              },
+            }
+          : {}),
         posterUrl: editPosterUrl.trim(),
         galleryUrls: Array.from(new Set([editPosterUrl.trim(), ...editGalleryUrls].filter(Boolean))).slice(0, 8),
         participatingTeams: parseCommaList(editTeamsInput, 24),
         highlights: parseCommaList(editHighlightsInput, 16),
+        country: editCountry,
+        taxRatePct: nextTaxRate,
         city: editCity.trim(),
         venue: editVenue.trim(),
         eventDate: editDate,
@@ -684,8 +877,9 @@ export function OrganizerDashboard() {
         description: editDesc.trim(),
         refundPolicy: editPolicy,
       });
-      setStatusMsg(`Updated event description and metadata for "${editTitle}".`);
+      setStatusMsg(`Updated event location, description, and metadata for "${editTitle}".`);
       setEditingEvent(null);
+      triggerRefresh();
       await loadAll();
     } catch (err) {
       setErrorMsg(extractReadableError(err));
@@ -1141,20 +1335,48 @@ export function OrganizerDashboard() {
                 </tr>
               ) : (
                 manageableEvents.map((evt) => {
-                  const remaining = Math.max(0, evt.totalQuantity - evt.soldQuantity);
+                  const remaining = Math.max(0, (evt.totalQuantity ?? 0) - (evt.soldQuantity ?? 0));
                   const isBusy = updatingEventId === evt.id;
                   return (
                     <tr key={evt.id} className="hover:bg-slate-50">
                       <td className="py-3 px-4">
                         <div className="font-semibold text-[#09142B]">{evt.title}</div>
                         {evt.shortDescription && (
-                          <div className="text-xs text-slate-500 truncate max-w-xs">{evt.shortDescription}</div>
+                          <div className="text-xs text-slate-500 truncate max-w-xs">
+                            {stripMarkdownSymbols(evt.shortDescription)}
+                          </div>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-xs text-slate-600">{evt.city}, {evt.country}</td>
+                      <td className="py-3 px-4 text-xs text-slate-600">
+                        <div>{evt.city}, {evt.country}</div>
+                        {evt.id === LEGACY_FSD_EVENT_ID &&
+                        ((evt.title || '').trim().toLowerCase() === 'fsd' ||
+                          (evt.country === 'US' && evt.city === 'New York')) ? (
+                          <button
+                            type="button"
+                            disabled={upgradingFsd}
+                            onClick={handleUpgradeLegacyFsd}
+                            className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[11px] font-semibold hover:bg-amber-200 disabled:opacity-50 cursor-pointer"
+                          >
+                            {upgradingFsd ? 'Upgrading...' : 'Apply Faisalabad 2027 Upgrade'}
+                          </button>
+                        ) : (
+                          evt.country === 'US' &&
+                          evt.city === 'New York' &&
+                          evt.id !== 'evt_nyc_global_summit' && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(evt)}
+                              className="text-[11px] font-semibold text-amber-700 hover:underline mt-0.5 cursor-pointer"
+                            >
+                              Verify / Update Location
+                            </button>
+                          )
+                        )}
+                      </td>
                       <td className="py-3 px-4 font-mono text-xs">{evt.eventDate}</td>
                       <td className="py-3 px-4 text-end font-mono tabular-nums text-xs">
-                        <div>{evt.soldQuantity.toLocaleString()} / {evt.totalQuantity.toLocaleString()}</div>
+                        <div>{(evt.soldQuantity ?? 0).toLocaleString()} / {(evt.totalQuantity ?? 0).toLocaleString()}</div>
                         <div className="text-[11px] text-slate-500">{remaining.toLocaleString()} left</div>
                       </td>
                       <td className="py-3 px-4 capitalize text-xs font-semibold">
@@ -2039,67 +2261,133 @@ export function OrganizerDashboard() {
       )}
 
       {tab === 'players' && (
-        <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
-          <div className="p-4 border-b border-slate-200">
-            <h3 className="font-display text-base font-bold text-[#09142B]">Registered Players & Teams</h3>
-            <p className="text-xs text-slate-500">Assign match brackets and check in tournament competitors.</p>
-          </div>
-          <table className="w-full text-xs text-start">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-              <tr>
-                <th className="py-3 px-4 font-semibold text-start">Player / Tag</th>
-                <th className="py-3 px-4 font-semibold text-start">Team & Division</th>
-                <th className="py-3 px-4 font-semibold text-start">Event</th>
-                <th className="py-3 px-4 font-semibold text-start">Match Slot</th>
-                <th className="py-3 px-4 font-semibold text-start">Status</th>
-                <th className="py-3 px-4 font-semibold text-end">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {players.length === 0 ? (
+        <div className="space-y-6">
+          <TournamentOpsPanel
+            events={manageableEvents}
+            teams={tournamentTeams}
+            matches={tournamentMatches}
+            onStatusMsg={setStatusMsg}
+            onErrorMsg={setErrorMsg}
+            onChanged={() => {
+              triggerRefresh();
+              loadAll();
+            }}
+          />
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+            <div className="p-4 border-b border-slate-200">
+              <h3 className="font-display text-base font-bold text-[#09142B]">
+                Individual Player Registrations ({players.length})
+              </h3>
+              <p className="text-xs text-slate-500">
+                Confirm, check in, or manage solo competitor entries for your tournaments.
+              </p>
+            </div>
+            <table className="w-full text-xs text-start">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-slate-500">
-                    No tournament participants registered for your events yet.
-                  </td>
+                  <th className="py-3 px-4 font-semibold text-start">Player / Tag</th>
+                  <th className="py-3 px-4 font-semibold text-start">Team & Division</th>
+                  <th className="py-3 px-4 font-semibold text-start">Event</th>
+                  <th className="py-3 px-4 font-semibold text-start">Match Slot</th>
+                  <th className="py-3 px-4 font-semibold text-start">Status</th>
+                  <th className="py-3 px-4 font-semibold text-end">Actions</th>
                 </tr>
-              ) : (
-                players.map((pl) => {
-                  const evt = events.find((e) => e.id === pl.eventId);
-                  return (
-                    <tr key={pl.id} className="hover:bg-slate-50">
-                      <td className="py-3 px-4 font-mono font-bold text-[#09142B]">{pl.gamerOrPlayerTag}</td>
-                      <td className="py-3 px-4 text-slate-600">
-                        {pl.teamName || 'Solo'} · {pl.division || 'Open'}
-                      </td>
-                      <td className="py-3 px-4 font-medium">{evt?.title || pl.eventId}</td>
-                      <td className="py-3 px-4 font-mono text-slate-600">{pl.matchSlot || 'Unassigned'}</td>
-                      <td className="py-3 px-4 uppercase font-semibold">{pl.status}</td>
-                      <td className="py-3 px-4 text-end space-x-2">
-                        {pl.status !== 'checked_in' && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setErrorMsg('');
-                              try {
-                                await updatePlayerRegistrationStatus(pl.id, 'checked_in', 'Main Stage — Match A1');
-                                setStatusMsg(`Checked in ${pl.gamerOrPlayerTag}.`);
-                                await loadAll();
-                              } catch (err) {
-                                setErrorMsg(extractReadableError(err));
-                              }
-                            }}
-                            className="px-2.5 py-1 bg-emerald-700 text-white rounded font-semibold cursor-pointer"
-                          >
-                            Check In
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {players.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                      No individual player registrations for your events yet.
+                    </td>
+                  </tr>
+                ) : (
+                  players.map((pl) => {
+                    const evt = manageableEvents.find((e) => e.id === pl.eventId);
+                    return (
+                      <tr key={pl.id} className="hover:bg-slate-50">
+                        <td className="py-3 px-4 font-mono font-bold text-[#09142B]">{pl.gamerOrPlayerTag}</td>
+                        <td className="py-3 px-4 text-slate-600">
+                          {pl.teamName || 'Solo'} · {pl.division || 'Open'}
+                        </td>
+                        <td className="py-3 px-4 font-medium">{evt?.title || pl.eventId}</td>
+                        <td className="py-3 px-4 font-mono text-slate-600">{pl.matchSlot || 'Unassigned'}</td>
+                        <td className="py-3 px-4 uppercase font-semibold">{pl.status}</td>
+                        <td className="py-3 px-4 text-end space-x-1.5 whitespace-nowrap">
+                          {pl.status === 'pending' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setErrorMsg('');
+                                try {
+                                  await updatePlayerRegistrationStatus(
+                                    pl.id,
+                                    'confirmed',
+                                    pl.matchSlot && pl.matchSlot !== 'Bracket Pending Assignment'
+                                      ? pl.matchSlot
+                                      : 'Bracket Confirmed'
+                                  );
+                                  setStatusMsg(`Confirmed ${pl.gamerOrPlayerTag}.`);
+                                  await loadAll();
+                                } catch (err) {
+                                  setErrorMsg(extractReadableError(err));
+                                }
+                              }}
+                              className="px-2.5 py-1 bg-[#2563EB] text-white rounded font-semibold cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                          )}
+                          {pl.status !== 'checked_in' && pl.status !== 'disqualified' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setErrorMsg('');
+                                try {
+                                  await updatePlayerRegistrationStatus(
+                                    pl.id,
+                                    'checked_in',
+                                    pl.matchSlot && pl.matchSlot !== 'Bracket Pending Assignment'
+                                      ? pl.matchSlot
+                                      : 'Venue Checked In'
+                                  );
+                                  setStatusMsg(`Checked in ${pl.gamerOrPlayerTag}.`);
+                                  await loadAll();
+                                } catch (err) {
+                                  setErrorMsg(extractReadableError(err));
+                                }
+                              }}
+                              className="px-2.5 py-1 bg-emerald-700 text-white rounded font-semibold cursor-pointer"
+                            >
+                              Check In
+                            </button>
+                          )}
+                          {pl.status !== 'disqualified' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setErrorMsg('');
+                                try {
+                                  await updatePlayerRegistrationStatus(pl.id, 'disqualified', 'Disqualified');
+                                  setStatusMsg(`Updated ${pl.gamerOrPlayerTag} to disqualified.`);
+                                  await loadAll();
+                                } catch (err) {
+                                  setErrorMsg(extractReadableError(err));
+                                }
+                              }}
+                              className="px-2.5 py-1 bg-amber-600 text-white rounded font-semibold cursor-pointer"
+                            >
+                              Disqualify
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -2160,17 +2448,29 @@ export function OrganizerDashboard() {
                     const grp = e.target.value as CategoryGroup;
                     setCategoryGroup(grp);
                     const first = EVENT_CATEGORIES.find((c) => c.group === grp);
+                    const nextCat = first ? first.name : category;
                     if (first) setCategory(first.name);
+                    setPosterUrl(getDefaultPosterForCategory(grp, nextCat));
+                    setEventFormat(getSuggestedFormatForCategory(grp, nextCat));
+                    setTournamentGameOrSport(nextCat);
                   }}
                   className="px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
                 >
-                  <option value="SPORTS">Sports</option>
-                  <option value="GAMING">Gaming & Esports</option>
-                  <option value="OTHER">Concerts, Conferences & Other</option>
+                  {CATEGORY_GROUP_META.map((grp) => (
+                    <option key={grp.id} value={grp.id}>
+                      {grp.label}
+                    </option>
+                  ))}
                 </select>
                 <select
                   value={category}
-                  onChange={(e) => setCategory(e.target.value)}
+                  onChange={(e) => {
+                    const nextCat = e.target.value;
+                    setCategory(nextCat);
+                    setPosterUrl(getDefaultPosterForCategory(categoryGroup, nextCat));
+                    setEventFormat(getSuggestedFormatForCategory(categoryGroup, nextCat));
+                    setTournamentGameOrSport(nextCat);
+                  }}
                   className="px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
                 >
                   {EVENT_CATEGORIES.filter((c) => c.group === categoryGroup).map((c) => (
@@ -2181,14 +2481,38 @@ export function OrganizerDashboard() {
             </div>
 
             <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">Event Format</label>
+              <select
+                value={eventFormat}
+                onChange={(e) => setEventFormat(e.target.value as EventFormat)}
+                className="w-full px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none"
+              >
+                <option value="standard">Standard Event (Concert, Seminar, Show, Exhibition)</option>
+                <option value="tournament">Tournament / Competition (Teams, Bracket, Prize Pool)</option>
+                <option value="festival">Festival / Cultural Celebration (Performers, Stages, Passes)</option>
+              </select>
+            </div>
+
+            <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
                 Country <RequiredMark />
               </label>
-              <select value={country} onChange={(e) => setCountry(e.target.value)} className="w-full px-3 py-2 text-sm border border-emerald-500 rounded-lg focus:outline-none">
+              <select
+                required
+                value={country}
+                onChange={(e) => {
+                  const nextCountry = e.target.value;
+                  countryTouchedRef.current = true;
+                  setCountry(nextCountry);
+                }}
+                className={getValidatedInputClass(createCountryVal)}
+              >
+                <option value="">Select event country...</option>
                 {countries.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
+                  <option key={c.id} value={c.id}>{c.name} ({c.id})</option>
                 ))}
               </select>
+              <FieldErrorText validation={createCountryVal} />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -2200,8 +2524,11 @@ export function OrganizerDashboard() {
                     <input
                       required
                       value={city}
-                      onChange={(e) => setCity(e.target.value)}
-                      placeholder="City"
+                      onChange={(e) => {
+                        cityTouchedRef.current = true;
+                        setCity(e.target.value);
+                      }}
+                      placeholder="Enter event city (e.g. Faisalabad, Lahore, Dubai)"
                       className={getValidatedInputClass(createCityVal)}
                     />
                     <FieldStatusIcon validation={createCityVal} />
@@ -2222,6 +2549,13 @@ export function OrganizerDashboard() {
                   <FieldErrorText validation={createVenueVal} />
                 </div>
               </div>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Location to save:{' '}
+                <span className="font-semibold text-[#09142B]">
+                  {city.trim() || 'City required'},{' '}
+                  {country ? countries.find((c) => c.id === country)?.name || country : 'Country required'}
+                </span>
+              </p>
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -2438,6 +2772,162 @@ export function OrganizerDashboard() {
             </div>
             <FieldErrorText validation={createDescVal} />
           </div>
+
+          {/* Tournament-Specific Details */}
+          {eventFormat === 'tournament' && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-[#09142B]">
+                  Tournament Details (Bracket, Schedule, Prize Pool & Entry Fees)
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTiers([
+                      { name: 'Player Entry', price: 25, quantity: 128, perks: 'Solo Competitor Slot + Player Badge' },
+                      { name: 'Team Registration', price: 100, quantity: 32, perks: 'Full Squad Bracket Entry (up to 5)' },
+                      { name: 'General Admission', price: 15, quantity: 500, perks: 'Spectator Seating Pass' },
+                      { name: 'VIP', price: 65, quantity: 100, perks: 'Stage-Front VIP Lounge' },
+                    ])
+                  }
+                  className="text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                >
+                  Load Tournament Ticket Tiers
+                </button>
+              </div>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Tournament Name</label>
+                  <input
+                    value={tournamentName}
+                    onChange={(e) => setTournamentName(e.target.value)}
+                    placeholder="Defaults to Event Title if blank"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Game or Sport</label>
+                  <input
+                    value={tournamentGameOrSport}
+                    onChange={(e) => setTournamentGameOrSport(e.target.value)}
+                    placeholder="e.g. Cricket T20, Valorant, PUBG Mobile"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Registration Deadline</label>
+                  <input
+                    type="date"
+                    value={tournamentRegDeadline}
+                    onChange={(e) => setTournamentRegDeadline(e.target.value)}
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Prize Pool</label>
+                  <input
+                    value={tournamentPrizePool}
+                    onChange={(e) => setTournamentPrizePool(e.target.value)}
+                    placeholder="e.g. $50,000 USD + Trophy"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-600 mb-1">Registration & Entry Fees Summary</label>
+                  <input
+                    value={tournamentEntryFeeNote}
+                    onChange={(e) => setTournamentEntryFeeNote(e.target.value)}
+                    placeholder="e.g. $25 Solo Player Entry · $100 Team Slot · Spectator Passes from $15"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Match Schedule</label>
+                  <textarea
+                    rows={2}
+                    value={tournamentMatchSchedule}
+                    onChange={(e) => setTournamentMatchSchedule(e.target.value)}
+                    placeholder="Group stage qualifiers Day 1, Semi-finals & Grand Final timing..."
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Tournament Rules & Bracket Format</label>
+                  <textarea
+                    rows={2}
+                    value={tournamentRulesSummary}
+                    onChange={(e) => setTournamentRulesSummary(e.target.value)}
+                    placeholder="Double elimination Bo3, check-in 60m prior, anti-cheat & roster lock..."
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Festival-Specific Details */}
+          {eventFormat === 'festival' && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-[#09142B]">
+                  Festival Program (Name, Type, Performers & Stage Schedule)
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTiers([
+                      { name: 'General Admission', price: 35, quantity: 1000, perks: 'Full Grounds & Main Stage Access' },
+                      { name: 'VIP', price: 110, quantity: 250, perks: 'VIP Viewing Deck, Fast-Track Gate & Lounge' },
+                      { name: 'Backstage', price: 240, quantity: 50, perks: 'Backstage Hospitality & Artist Meet Zone' },
+                    ])
+                  }
+                  className="text-xs font-semibold text-[#2563EB] hover:underline cursor-pointer"
+                >
+                  Load Festival VIP & GA Tiers
+                </button>
+              </div>
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Festival Name</label>
+                  <input
+                    value={festivalName}
+                    onChange={(e) => setFestivalName(e.target.value)}
+                    placeholder="Defaults to Event Title if blank"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Festival Type</label>
+                  <input
+                    value={festivalType}
+                    onChange={(e) => setFestivalType(e.target.value)}
+                    placeholder="e.g. Sufi & Qawwali Night, Eid Cultural Gala, Food & BBQ Expo"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Performers / Featured Artists (comma-separated)</label>
+                  <input
+                    value={festivalPerformersInput}
+                    onChange={(e) => setFestivalPerformersInput(e.target.value)}
+                    placeholder="e.g. Rahat Fateh Ali Khan, Atif Aslam, Ensemble Orchestra"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Festival Stage & Set Schedule</label>
+                  <input
+                    value={festivalScheduleSummary}
+                    onChange={(e) => setFestivalScheduleSummary(e.target.value)}
+                    placeholder="Gates 17:00 · Acoustic Set 18:30 · Headliner 21:00"
+                    className="w-full px-2.5 py-2 border border-slate-200 rounded-md bg-white"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Initial Policy Options attached automatically */}
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
@@ -3057,20 +3547,41 @@ export function OrganizerDashboard() {
                   <FieldErrorText validation={editTitleVal} />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-600 mb-1">Short Description</label>
+                  <label className="block font-medium text-slate-600 mb-1">
+                    Organizer Name {isAdmin ? <RequiredMark /> : '(Super Admin Managed)'}
+                  </label>
                   <div className="relative">
                     <input
-                      value={editShortDesc}
-                      onChange={(e) => setEditShortDesc(e.target.value)}
-                      className={getValidatedInputClass(editShortDescVal)}
+                      required={isAdmin}
+                      disabled={!isAdmin}
+                      value={editOrganizerName}
+                      onChange={(e) => setEditOrganizerName(e.target.value)}
+                      className={
+                        isAdmin
+                          ? getValidatedInputClass(editOrganizerNameVal)
+                          : 'w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-slate-50 text-slate-500 cursor-not-allowed'
+                      }
                     />
-                    <FieldStatusIcon validation={editShortDescVal} />
+                    {isAdmin && <FieldStatusIcon validation={editOrganizerNameVal} />}
                   </div>
-                  <FieldErrorText validation={editShortDescVal} />
+                  {isAdmin && <FieldErrorText validation={editOrganizerNameVal} />}
                 </div>
               </div>
 
-              <div className="grid sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block font-medium text-slate-600 mb-1">Short Description</label>
+                <div className="relative">
+                  <input
+                    value={editShortDesc}
+                    onChange={(e) => setEditShortDesc(e.target.value)}
+                    className={getValidatedInputClass(editShortDescVal)}
+                  />
+                  <FieldStatusIcon validation={editShortDescVal} />
+                </div>
+                <FieldErrorText validation={editShortDescVal} />
+              </div>
+
+              <div className="grid sm:grid-cols-4 gap-3">
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">Category Group</label>
                   <select
@@ -3083,9 +3594,11 @@ export function OrganizerDashboard() {
                     }}
                     className="w-full px-2.5 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none"
                   >
-                    <option value="SPORTS">Sports</option>
-                    <option value="GAMING">Gaming</option>
-                    <option value="OTHER">Other</option>
+                    {CATEGORY_GROUP_META.map((grp) => (
+                      <option key={grp.id} value={grp.id}>
+                        {grp.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -3094,6 +3607,21 @@ export function OrganizerDashboard() {
                     {EVENT_CATEGORIES.filter((c) => c.group === editCategoryGroup).map((c) => (
                       <option key={c.id} value={c.name}>{c.name}</option>
                     ))}
+                    {!EVENT_CATEGORIES.some((c) => c.group === editCategoryGroup && c.name === editCategory) && (
+                      <option value={editCategory}>{editCategory}</option>
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">Format</label>
+                  <select
+                    value={editEventFormat}
+                    onChange={(e) => setEditEventFormat(e.target.value as EventFormat)}
+                    className="w-full px-2.5 py-2 text-xs border border-emerald-500 rounded-lg focus:outline-none"
+                  >
+                    <option value="standard">Standard Event</option>
+                    <option value="tournament">Tournament</option>
+                    <option value="festival">Festival</option>
                   </select>
                 </div>
                 <div>
@@ -3105,6 +3633,93 @@ export function OrganizerDashboard() {
                   </select>
                 </div>
               </div>
+
+              {editEventFormat === 'tournament' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
+                  <div className="font-bold text-[#09142B]">Tournament Fields</div>
+                  <div className="grid sm:grid-cols-3 gap-2">
+                    <input
+                      value={editTournamentName}
+                      onChange={(e) => setEditTournamentName(e.target.value)}
+                      placeholder="Tournament name"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      value={editTournamentGame}
+                      onChange={(e) => setEditTournamentGame(e.target.value)}
+                      placeholder="Game or sport"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      type="date"
+                      value={editTournamentRegDeadline}
+                      onChange={(e) => setEditTournamentRegDeadline(e.target.value)}
+                      title="Registration deadline"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      value={editTournamentPrizePool}
+                      onChange={(e) => setEditTournamentPrizePool(e.target.value)}
+                      placeholder="Prize pool"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      value={editTournamentEntryFeeNote}
+                      onChange={(e) => setEditTournamentEntryFeeNote(e.target.value)}
+                      placeholder="Entry fee note"
+                      className="sm:col-span-2 px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                  </div>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    <textarea
+                      rows={2}
+                      value={editTournamentMatchSchedule}
+                      onChange={(e) => setEditTournamentMatchSchedule(e.target.value)}
+                      placeholder="Match schedule..."
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <textarea
+                      rows={2}
+                      value={editTournamentRulesSummary}
+                      onChange={(e) => setEditTournamentRulesSummary(e.target.value)}
+                      placeholder="Tournament rules & format..."
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {editEventFormat === 'festival' && (
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
+                  <div className="font-bold text-[#09142B]">Festival Fields</div>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    <input
+                      value={editFestivalName}
+                      onChange={(e) => setEditFestivalName(e.target.value)}
+                      placeholder="Festival name"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      value={editFestivalType}
+                      onChange={(e) => setEditFestivalType(e.target.value)}
+                      placeholder="Festival type"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      value={editFestivalPerformers}
+                      onChange={(e) => setEditFestivalPerformers(e.target.value)}
+                      placeholder="Performers (comma-separated)"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                    <input
+                      value={editFestivalSchedule}
+                      onChange={(e) => setEditFestivalSchedule(e.target.value)}
+                      placeholder="Stage / set schedule"
+                      className="px-2.5 py-1.5 border border-slate-200 rounded bg-white"
+                    />
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="block font-medium text-slate-600 mb-1">Gallery Images</label>
@@ -3128,7 +3743,22 @@ export function OrganizerDashboard() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1">
+                    Country <RequiredMark />
+                  </label>
+                  <select
+                    value={editCountry}
+                    onChange={(e) => setEditCountry(e.target.value)}
+                    className={getValidatedInputClass(editCountryVal)}
+                  >
+                    {countries.map((c) => (
+                      <option key={c.id} value={c.id}>{c.name} ({c.id})</option>
+                    ))}
+                  </select>
+                  <FieldErrorText validation={editCountryVal} />
+                </div>
                 <div>
                   <label className="block font-medium text-slate-600 mb-1">
                     City <RequiredMark />
@@ -3138,6 +3768,7 @@ export function OrganizerDashboard() {
                       required
                       value={editCity}
                       onChange={(e) => setEditCity(e.target.value)}
+                      placeholder="Enter event city"
                       className={getValidatedInputClass(editCityVal)}
                     />
                     <FieldStatusIcon validation={editCityVal} />

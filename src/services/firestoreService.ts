@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -28,6 +29,7 @@ import {
   auth,
   BOOTSTRAP_ADMIN_EMAIL,
   db,
+  formatPermissionError,
   handleFirestoreError,
   isBootstrapAdminEmail,
   OperationType,
@@ -36,12 +38,15 @@ import type {
   AuditLogRecord,
   BookingRecord,
   CommissionConfig,
+  ConfirmWinnerAdvancementInput,
+  ConfirmWinnerAdvancementResponse,
   CountryConfig,
   CouponRecord,
   CurrencyConfig,
   EventItem,
   EventRule,
   EventRuleCategory,
+  FestivalMeta,
   NotificationRecord,
   OrganizerProfile,
   PaymentProviderId,
@@ -49,14 +54,38 @@ import type {
   PayoutRecord,
   PlayerRegistration,
   RefundRecord,
+  ReverseWinnerAdvancementInput,
+  ReverseWinnerAdvancementResponse,
   ReviewRecord,
   SellerProfile,
   TicketRecord,
   TicketType,
+  TournamentAdvancementRecord,
+  TournamentBracketConfigRecord,
+  TournamentMatch,
+  TournamentMatchStatus,
+  TournamentMeta,
+  TournamentSlotClaimRecord,
+  TournamentTeamRegistration,
+  TournamentTeamStatus,
   UserProfile,
   UserRole,
   WalletRecord,
 } from '../types/models';
+import {
+  buildMatchScoreCreateField,
+  buildMatchScoreUpdateField,
+  validateMatchScoreSummary,
+} from '../utils/matchScore';
+import { resolveMatchSlotOnReview } from '../utils/teamSlotStatus';
+import {
+  confirmWinnerAdvancementViaBackend,
+  createTournamentMatchViaBackend,
+  deleteTournamentMatchViaBackend,
+  reverseWinnerAdvancementViaBackend,
+  updateTournamentMatchViaBackend,
+  type BackendTransportDeps,
+} from './tournamentBackendApi';
 
 export function makeId(prefix: string): string {
   const rand = crypto.randomUUID().replace(/-/g, '').slice(0, 14);
@@ -85,16 +114,19 @@ async function readDocServerFirst(ref: ReturnType<typeof doc>) {
 }
 
 async function checkCallerIsAdmin(uid: string): Promise<boolean> {
-  if (!auth.currentUser || auth.currentUser.emailVerified !== true) return false;
-  if (isBootstrapAdminEmail(auth.currentUser.email)) return true;
+  if (!auth.currentUser || auth.currentUser.uid !== uid || auth.currentUser.emailVerified !== true) {
+    return false;
+  }
   try {
-    const userSnap = await readDocServerFirst(doc(db, 'users', uid));
+    const [userSnap, adminSnap] = await Promise.all([
+      readDocServerFirst(doc(db, 'users', uid)),
+      readDocServerFirst(doc(db, 'admins', uid)),
+    ]);
     if (userSnap.exists()) {
       const userData = userSnap.data() as UserProfile;
       if (userData.status !== 'active') return false;
-      if (userData.role === 'super_admin') return true;
+      return userData.role === 'super_admin' || adminSnap.exists();
     }
-    const adminSnap = await readDocServerFirst(doc(db, 'admins', uid));
     return adminSnap.exists();
   } catch {
     return false;
@@ -232,7 +264,10 @@ export async function ensureUserProfile(firebaseUser: {
           }
           return needsProfileRepair ? repairedProfile : existing;
         } catch (repairErr) {
-          console.warn('Bootstrap admin repair warning:', repairErr);
+          console.error('Bootstrap admin repair failed:', repairErr);
+          if (needsProfileRepair) {
+            handleFirestoreError(repairErr, OperationType.WRITE, `users/${firebaseUser.uid}`);
+          }
           return existing;
         }
       }
@@ -372,110 +407,241 @@ export async function applyOrEnsureOrganizerProfile(
   }
 }
 
-export async function seedInitialMarketplaceCatalog(adminUid: string): Promise<void> {
-  const now = new Date().toISOString();
+export interface SeedCatalogOptions {
+  forceSync?: boolean;
+  throwIfNotAdmin?: boolean;
+}
+
+export interface SeedCatalogResult {
+  skipped: boolean;
+  alreadyInitialized: boolean;
+  createdEventsCount: number;
+  createdTiersCount: number;
+  createdRulesCount: number;
+}
+
+export async function seedInitialMarketplaceCatalog(
+  adminUid: string,
+  options: SeedCatalogOptions = {}
+): Promise<SeedCatalogResult> {
+  const verifiedUid = assertVerifiedAuth('initialize global marketplace catalog');
+  const effectiveAdminUid = verifiedUid;
+  if (adminUid && effectiveAdminUid !== adminUid) {
+    throw new Error('Permission denied: Authenticated UID does not match the Super Admin context.');
+  }
+  const callerIsAdmin = await checkCallerIsAdmin(effectiveAdminUid);
+
+  if (!callerIsAdmin) {
+    if (options.throwIfNotAdmin) {
+      throw new Error(
+        'Permission denied: Only a verified active Super Admin can initialize or synchronize the global catalog.'
+      );
+    }
+    return {
+      skipped: true,
+      alreadyInitialized: false,
+      createdEventsCount: 0,
+      createdTiersCount: 0,
+      createdRulesCount: 0,
+    };
+  }
+
+  const sentinelRef = doc(db, 'system_meta', 'catalog_seed_v1');
+  let sentinelExists = false;
   try {
-    const [existingComm, existingSeedOrg, existingEvts, existingTiers, existingRules, existingCoupon] = await Promise.all([
-      getDoc(doc(db, 'commissions', 'default')),
-      getDoc(doc(db, 'organizers', 'seed_org_global')),
-      getDocs(query(collection(db, 'events'), where('status', '==', 'published'))),
-      getDocs(query(collection(db, 'ticket_types'), where('quantity', '>=', 0))),
-      getDocs(query(collection(db, 'event_rules'), where('sortOrder', '>=', 0))),
-      getDoc(doc(db, 'coupons', 'cpn_welcome100')),
-    ]);
+    const sentinelSnap = await getDoc(sentinelRef);
+    sentinelExists = sentinelSnap.exists() && sentinelSnap.data()?.initialized === true;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'system_meta/catalog_seed_v1');
+  }
 
-    if (
-      existingComm.exists() &&
-      existingSeedOrg.exists() &&
-      !existingEvts.empty &&
-      !existingTiers.empty &&
-      !existingRules.empty &&
-      existingCoupon.exists()
-    ) {
-      return;
+  if (sentinelExists && !options.forceSync) {
+    return {
+      skipped: true,
+      alreadyInitialized: true,
+      createdEventsCount: 0,
+      createdTiersCount: 0,
+      createdRulesCount: 0,
+    };
+  }
+
+  const now = new Date().toISOString();
+
+  let commExists = false;
+  try {
+    commExists = (await getDoc(doc(db, 'commissions', 'default'))).exists();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'commissions/default');
+  }
+
+  let seedOrgExists = false;
+  try {
+    seedOrgExists = (await getDoc(doc(db, 'organizers', 'seed_org_global'))).exists();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'organizers/seed_org_global');
+  }
+
+  let seedWalletExists = false;
+  try {
+    seedWalletExists = (await getDoc(doc(db, 'wallets', 'wallet_seed_org_global'))).exists();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'wallets/wallet_seed_org_global');
+  }
+
+  let couponExists = false;
+  try {
+    couponExists = (await getDoc(doc(db, 'coupons', 'cpn_welcome100'))).exists();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'coupons/cpn_welcome100');
+  }
+
+  let missingEvents: EventItem[] = [];
+  try {
+    const evtSnaps = await Promise.all(
+      SEED_EVENTS.map((evt) => getDoc(doc(db, 'events', evt.id)))
+    );
+    missingEvents = SEED_EVENTS.filter((_, idx) => !evtSnaps[idx].exists());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'events');
+  }
+
+  let missingTiers: TicketType[] = [];
+  try {
+    const tierSnaps = await Promise.all(
+      SEED_TICKET_TYPES.map((tt) => getDoc(doc(db, 'ticket_types', tt.id)))
+    );
+    missingTiers = SEED_TICKET_TYPES.filter((_, idx) => !tierSnaps[idx].exists());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, 'ticket_types');
+  }
+
+  let missingRules: EventRule[] = [];
+  try {
+    const rulesSnap = await getDocs(
+      query(collection(db, 'event_rules'), where('organizerId', '==', 'seed_org_global'))
+    );
+    const existingRuleIds = new Set(rulesSnap.docs.map((d) => d.id));
+    missingRules = SEED_EVENT_RULES.filter((rule) => !existingRuleIds.has(rule.id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'event_rules');
+  }
+
+  if (!commExists) {
+    try {
+      await setDoc(doc(db, 'commissions', 'default'), {
+        ...DEFAULT_COMMISSION_CONFIG,
+        updatedAt: now,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'commissions/default');
     }
 
-    if (!existingComm.exists() || !existingSeedOrg.exists()) {
-      const refBatch = writeBatch(db);
-      if (!existingComm.exists()) {
-        refBatch.set(doc(db, 'commissions', 'default'), {
-          ...DEFAULT_COMMISSION_CONFIG,
-          updatedAt: now,
-        });
-        for (const c of DEFAULT_COUNTRIES) {
-          refBatch.set(doc(db, 'countries', c.id), c);
+    try {
+      for (let i = 0; i < DEFAULT_COUNTRIES.length; i += 5) {
+        const chunk = DEFAULT_COUNTRIES.slice(i, i + 5);
+        const countryBatch = writeBatch(db);
+        for (const c of chunk) {
+          countryBatch.set(doc(db, 'countries', c.id), c);
         }
-        for (const cur of DEFAULT_CURRENCIES) {
-          refBatch.set(doc(db, 'currencies', cur.id), cur);
-        }
-        for (const cat of EVENT_CATEGORIES) {
-          refBatch.set(doc(db, 'event_categories', cat.id), { ...cat, active: true });
-        }
+        await countryBatch.commit();
       }
-      if (!existingSeedOrg.exists()) {
-        refBatch.set(doc(db, 'organizers', 'seed_org_global'), {
-          id: 'seed_org_global',
-          userId: adminUid,
-          organizationName: 'Global Ticket Pro Official Partners',
-          country: 'US',
-          city: 'New York',
-          approvalStatus: 'approved',
-          subscriptionPlan: 'enterprise',
-          eventLimit: 500,
-          ratingAvg: 4.9,
-          reviewCount: 181,
-          kycVerified: true,
-          createdAt: now,
-          updatedAt: now,
-        });
-        refBatch.set(doc(db, 'wallets', 'wallet_seed_org_global'), {
-          id: 'wallet_seed_org_global',
-          userId: adminUid,
-          ownerType: 'organizer',
-          currency: 'USD',
-          totalEarnings: 0,
-          availableBalance: 0,
-          pendingBalance: 0,
-          withdrawnAmount: 0,
-          updatedAt: now,
-        });
-      }
-      await refBatch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'countries');
     }
 
-    if (existingEvts.empty) {
-      const evtBatch = writeBatch(db);
-      for (const evt of SEED_EVENTS) {
-        evtBatch.set(doc(db, 'events', evt.id), evt);
-      }
-      await evtBatch.commit();
-    } else {
-      const existingEventIds = new Set(existingEvts.docs.map((d) => d.id));
-      const missingEvents = SEED_EVENTS.filter((evt) => !existingEventIds.has(evt.id));
-      if (missingEvents.length > 0) {
-        const evtAddBatch = writeBatch(db);
-        for (const evt of missingEvents) {
-          evtAddBatch.set(doc(db, 'events', evt.id), evt);
+    try {
+      for (let i = 0; i < DEFAULT_CURRENCIES.length; i += 5) {
+        const chunk = DEFAULT_CURRENCIES.slice(i, i + 5);
+        const currencyBatch = writeBatch(db);
+        for (const cur of chunk) {
+          currencyBatch.set(doc(db, 'currencies', cur.id), cur);
         }
-        await evtAddBatch.commit();
+        await currencyBatch.commit();
       }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'currencies');
     }
 
-    if (existingTiers.empty) {
-      for (let i = 0; i < SEED_TICKET_TYPES.length; i += 4) {
-        const chunkBatch = writeBatch(db);
-        for (const tt of SEED_TICKET_TYPES.slice(i, i + 4)) {
-          chunkBatch.set(doc(db, 'ticket_types', tt.id), tt);
+    try {
+      for (let i = 0; i < EVENT_CATEGORIES.length; i += 5) {
+        const chunk = EVENT_CATEGORIES.slice(i, i + 5);
+        const catBatch = writeBatch(db);
+        for (const cat of chunk) {
+          catBatch.set(doc(db, 'event_categories', cat.id), { ...cat, active: true });
         }
-        await chunkBatch.commit();
+        await catBatch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'event_categories');
+    }
+  }
+
+  if (!seedOrgExists) {
+    try {
+      await setDoc(doc(db, 'organizers', 'seed_org_global'), {
+        id: 'seed_org_global',
+        userId: effectiveAdminUid,
+        organizationName: 'Global Ticket Pro Official Partners',
+        country: 'US',
+        city: 'New York',
+        approvalStatus: 'approved',
+        subscriptionPlan: 'enterprise',
+        eventLimit: 500,
+        ratingAvg: 4.9,
+        reviewCount: 181,
+        kycVerified: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'organizers/seed_org_global');
+    }
+  }
+
+  if (!seedWalletExists) {
+    try {
+      await setDoc(doc(db, 'wallets', 'wallet_seed_org_global'), {
+        id: 'wallet_seed_org_global',
+        userId: effectiveAdminUid,
+        ownerType: 'organizer',
+        currency: 'USD',
+        totalEarnings: 0,
+        availableBalance: 0,
+        pendingBalance: 0,
+        withdrawnAmount: 0,
+        updatedAt: now,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'wallets/wallet_seed_org_global');
+    }
+  }
+
+  if (missingEvents.length > 0) {
+    for (const evt of missingEvents) {
+      try {
+        await setDoc(doc(db, 'events', evt.id), evt);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `events/${evt.id}`);
       }
     }
+  }
 
-    if (!existingCoupon.exists()) {
+  if (missingTiers.length > 0) {
+    for (const tt of missingTiers) {
+      try {
+        await setDoc(doc(db, 'ticket_types', tt.id), tt);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `ticket_types/${tt.id}`);
+      }
+    }
+  }
+
+  if (!couponExists) {
+    try {
       await setDoc(doc(db, 'coupons', 'cpn_welcome100'), {
         id: 'cpn_welcome100',
         eventId: 'evt_dubai_cricket_2026',
-        organizerId: adminUid,
+        organizerId: effectiveAdminUid,
         code: 'GLOBAL100',
         discountPct: 100,
         maxUses: 500,
@@ -484,20 +650,41 @@ export async function seedInitialMarketplaceCatalog(adminUid: string): Promise<v
         expiresAt: '2027-12-31',
         createdAt: now,
       });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'coupons/cpn_welcome100');
     }
+  }
 
-    if (existingRules.empty) {
-      for (let i = 0; i < SEED_EVENT_RULES.length; i += 4) {
-        const rulesBatch = writeBatch(db);
-        for (const rule of SEED_EVENT_RULES.slice(i, i + 4)) {
-          rulesBatch.set(doc(db, 'event_rules', rule.id), rule);
-        }
-        await rulesBatch.commit();
+  if (missingRules.length > 0) {
+    for (const rule of missingRules) {
+      try {
+        await setDoc(doc(db, 'event_rules', rule.id), rule);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `event_rules/${rule.id}`);
       }
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'seed_catalog');
   }
+
+  try {
+    await setDoc(sentinelRef, {
+      id: 'catalog_seed_v1',
+      initialized: true,
+      initializedBy: effectiveAdminUid,
+      version: 1,
+      seededEventsCount: SEED_EVENTS.length,
+      updatedAt: now,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'system_meta/catalog_seed_v1');
+  }
+
+  return {
+    skipped: false,
+    alreadyInitialized: false,
+    createdEventsCount: missingEvents.length,
+    createdTiersCount: missingTiers.length,
+    createdRulesCount: missingRules.length,
+  };
 }
 
 export function subscribePublicCatalog(callbacks: {
@@ -507,6 +694,8 @@ export function subscribePublicCatalog(callbacks: {
   onCountries: (countries: CountryConfig[]) => void;
   onCurrencies: (currencies: CurrencyConfig[]) => void;
   onCommissionConfig: (config: CommissionConfig) => void;
+  onReady?: () => void;
+  onError?: (err: unknown) => void;
 }): Unsubscribe[] {
   const unsubs: Unsubscribe[] = [];
 
@@ -515,10 +704,20 @@ export function subscribePublicCatalog(callbacks: {
       query(collection(db, 'events'), where('status', 'in', ['published', 'paused', 'completed', 'cancelled'])),
       (snap) => {
         if (!snap.empty) {
-          callbacks.onEvents(snap.docs.map((d) => d.data() as EventItem));
+          const byId = new Map<string, EventItem>();
+          for (const d of snap.docs) {
+            const item = d.data() as EventItem;
+            byId.set(item.id || d.id, item);
+          }
+          callbacks.onEvents(Array.from(byId.values()));
         }
+        callbacks.onReady?.();
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'events')
+      (err) => {
+        callbacks.onReady?.();
+        callbacks.onError?.(err);
+        handleFirestoreError(err, OperationType.LIST, 'events');
+      }
     )
   );
 
@@ -527,7 +726,12 @@ export function subscribePublicCatalog(callbacks: {
       query(collection(db, 'ticket_types'), where('quantity', '>=', 0)),
       (snap) => {
         if (!snap.empty) {
-          callbacks.onTicketTypes(snap.docs.map((d) => d.data() as TicketType));
+          const byId = new Map<string, TicketType>();
+          for (const d of snap.docs) {
+            const item = d.data() as TicketType;
+            byId.set(item.id || d.id, item);
+          }
+          callbacks.onTicketTypes(Array.from(byId.values()));
         }
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'ticket_types')
@@ -539,9 +743,14 @@ export function subscribePublicCatalog(callbacks: {
       query(collection(db, 'event_rules'), where('sortOrder', '>=', 0)),
       (snap) => {
         if (!snap.empty) {
-          const sorted = snap.docs
-            .map((d) => d.data() as EventRule)
-            .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt.localeCompare(b.createdAt));
+          const byId = new Map<string, EventRule>();
+          for (const d of snap.docs) {
+            const item = d.data() as EventRule;
+            byId.set(item.id || d.id, item);
+          }
+          const sorted = Array.from(byId.values()).sort(
+            (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || (a.createdAt || '').localeCompare(b.createdAt || '')
+          );
           callbacks.onEventRules(sorted);
         }
       },
@@ -616,6 +825,35 @@ export async function updateUserProfileFields(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
   }
+}
+
+function sanitizeTournamentMeta(meta?: TournamentMeta): TournamentMeta | undefined {
+  if (!meta) return undefined;
+  const out: TournamentMeta = {};
+  if (meta.tournamentName?.trim()) out.tournamentName = meta.tournamentName.trim().slice(0, 160);
+  if (meta.gameOrSport?.trim()) out.gameOrSport = meta.gameOrSport.trim().slice(0, 80);
+  if (meta.registrationDeadline?.trim()) out.registrationDeadline = meta.registrationDeadline.trim().slice(0, 40);
+  if (meta.matchSchedule?.trim()) out.matchSchedule = meta.matchSchedule.trim().slice(0, 1000);
+  if (meta.tournamentRulesSummary?.trim()) out.tournamentRulesSummary = meta.tournamentRulesSummary.trim().slice(0, 1500);
+  if (meta.prizePool?.trim()) out.prizePool = meta.prizePool.trim().slice(0, 120);
+  if (meta.entryFeeNote?.trim()) out.entryFeeNote = meta.entryFeeNote.trim().slice(0, 200);
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeFestivalMeta(meta?: FestivalMeta): FestivalMeta | undefined {
+  if (!meta) return undefined;
+  const out: FestivalMeta = {};
+  if (meta.festivalName?.trim()) out.festivalName = meta.festivalName.trim().slice(0, 160);
+  if (meta.festivalType?.trim()) out.festivalType = meta.festivalType.trim().slice(0, 80);
+  if (Array.isArray(meta.performers)) {
+    const cleanPerfs = meta.performers
+      .filter((p) => typeof p === 'string' && p.trim().length > 0)
+      .map((p) => p.trim().slice(0, 100))
+      .slice(0, 30);
+    if (cleanPerfs.length > 0) out.performers = cleanPerfs;
+  }
+  if (meta.scheduleSummary?.trim()) out.scheduleSummary = meta.scheduleSummary.trim().slice(0, 1000);
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export async function createEventWithTiers(
@@ -744,13 +982,32 @@ export async function createEventWithTiers(
         ? Math.max(0, Math.min(50, eventInput.taxRatePct))
         : 0;
 
+    const effectiveFormat = eventInput.eventFormat;
+    const cleanTournamentMeta =
+      effectiveFormat === 'festival' || effectiveFormat === 'standard'
+        ? undefined
+        : sanitizeTournamentMeta(eventInput.tournamentMeta);
+    const cleanFestivalMeta =
+      effectiveFormat === 'tournament' || effectiveFormat === 'standard' || cleanTournamentMeta
+        ? undefined
+        : sanitizeFestivalMeta(eventInput.festivalMeta);
+    const {
+      tournamentMeta: _rawTm,
+      festivalMeta: _rawFm,
+      eventFormat: _rawEf,
+      ...baseEventInput
+    } = eventInput;
+
     const eventDoc: EventItem = {
-      ...eventInput,
+      ...baseEventInput,
       id: eventId,
       organizerId: uid,
       organizerName: cleanOrganizerName,
       title: cleanTitle,
       shortDescription: (eventInput.shortDescription || '').trim().slice(0, 320),
+      ...(effectiveFormat ? { eventFormat: effectiveFormat } : {}),
+      ...(cleanTournamentMeta ? { tournamentMeta: cleanTournamentMeta } : {}),
+      ...(cleanFestivalMeta ? { festivalMeta: cleanFestivalMeta } : {}),
       description: cleanDesc,
       country: cleanCountry,
       city: cleanCity,
@@ -1134,10 +1391,14 @@ export async function updateEventDetails(
   updates: Partial<
     Pick<
       EventItem,
+      | 'organizerName'
       | 'title'
       | 'shortDescription'
       | 'categoryGroup'
       | 'category'
+      | 'eventFormat'
+      | 'tournamentMeta'
+      | 'festivalMeta'
       | 'description'
       | 'posterUrl'
       | 'galleryUrls'
@@ -1157,6 +1418,8 @@ export async function updateEventDetails(
       | 'contactEmail'
       | 'contactPhone'
       | 'contactWebsite'
+      | 'taxRatePct'
+      | 'licenseCode'
       | 'status'
     >
   >
@@ -1165,6 +1428,14 @@ export async function updateEventDetails(
   const cleanUpdates: Record<string, unknown> = {
     updatedAt: new Date().toISOString(),
   };
+
+  if (updates.organizerName !== undefined) {
+    const cleanOrgName = updates.organizerName.trim();
+    if (cleanOrgName.length < 2 || cleanOrgName.length > 140) {
+      throw new Error('Organizer name must be between 2 and 140 characters.');
+    }
+    cleanUpdates.organizerName = cleanOrgName;
+  }
 
   if (updates.title !== undefined) {
     const cleanTitle = updates.title.trim();
@@ -1178,6 +1449,35 @@ export async function updateEventDetails(
   }
   if (updates.categoryGroup !== undefined) cleanUpdates.categoryGroup = updates.categoryGroup;
   if (updates.category !== undefined) cleanUpdates.category = updates.category.trim().slice(0, 64);
+  if (updates.eventFormat !== undefined) {
+    cleanUpdates.eventFormat = updates.eventFormat;
+    if (updates.eventFormat === 'standard') {
+      cleanUpdates.tournamentMeta = deleteField();
+      cleanUpdates.festivalMeta = deleteField();
+    } else if (updates.eventFormat === 'tournament') {
+      cleanUpdates.festivalMeta = deleteField();
+      if (updates.tournamentMeta !== undefined) {
+        const cleanTMeta = sanitizeTournamentMeta(updates.tournamentMeta);
+        cleanUpdates.tournamentMeta = cleanTMeta ?? deleteField();
+      }
+    } else if (updates.eventFormat === 'festival') {
+      cleanUpdates.tournamentMeta = deleteField();
+      if (updates.festivalMeta !== undefined) {
+        const cleanFMeta = sanitizeFestivalMeta(updates.festivalMeta);
+        cleanUpdates.festivalMeta = cleanFMeta ?? deleteField();
+      }
+    }
+  } else {
+    if (updates.tournamentMeta !== undefined) {
+      const cleanTMeta = sanitizeTournamentMeta(updates.tournamentMeta);
+      cleanUpdates.tournamentMeta = cleanTMeta ?? deleteField();
+      cleanUpdates.festivalMeta = deleteField();
+    } else if (updates.festivalMeta !== undefined) {
+      const cleanFMeta = sanitizeFestivalMeta(updates.festivalMeta);
+      cleanUpdates.festivalMeta = cleanFMeta ?? deleteField();
+      cleanUpdates.tournamentMeta = deleteField();
+    }
+  }
   if (updates.description !== undefined) {
     const cleanDesc = updates.description.trim();
     if (cleanDesc.length < 10 || cleanDesc.length > 4000) {
@@ -1195,7 +1495,13 @@ export async function updateEventDetails(
   if (updates.highlights !== undefined) {
     cleanUpdates.highlights = updates.highlights.filter((h) => typeof h === 'string' && h.trim().length > 0).slice(0, 16);
   }
-  if (updates.country !== undefined) cleanUpdates.country = updates.country.trim().slice(0, 80);
+  if (updates.country !== undefined) {
+    const cleanCountry = updates.country.trim().slice(0, 80);
+    if (cleanCountry.length < 2) {
+      throw new Error('Please select a valid event country.');
+    }
+    cleanUpdates.country = cleanCountry;
+  }
   if (updates.city !== undefined) {
     const cleanCity = updates.city.trim();
     if (cleanCity.length < 2 || cleanCity.length > 80) {
@@ -1221,16 +1527,118 @@ export async function updateEventDetails(
       ? Math.max(0, Math.min(99, Math.floor(updates.minimumAge)))
       : 0;
   }
+  if (updates.taxRatePct !== undefined) {
+    cleanUpdates.taxRatePct = Number.isFinite(updates.taxRatePct)
+      ? Math.max(0, Math.min(50, updates.taxRatePct))
+      : 0;
+  }
   if (updates.ageRestrictionNote !== undefined) cleanUpdates.ageRestrictionNote = updates.ageRestrictionNote.trim().slice(0, 200);
   if (updates.contactEmail !== undefined) cleanUpdates.contactEmail = updates.contactEmail.trim().slice(0, 200);
   if (updates.contactPhone !== undefined) cleanUpdates.contactPhone = updates.contactPhone.trim().slice(0, 40);
   if (updates.contactWebsite !== undefined) cleanUpdates.contactWebsite = updates.contactWebsite.trim().slice(0, 300);
+  if (updates.licenseCode !== undefined) cleanUpdates.licenseCode = updates.licenseCode.trim().slice(0, 64);
   if (updates.status !== undefined) cleanUpdates.status = updates.status;
 
   try {
     await updateDoc(doc(db, 'events', eventId), cleanUpdates);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `events/${eventId}`);
+  }
+}
+
+export const LEGACY_FSD_EVENT_ID = 'evt_46762d8fd9f349';
+
+export async function upgradeLegacyFsdEventIfNeeded(options?: {
+  quiet?: boolean;
+}): Promise<boolean> {
+  const quiet = Boolean(options?.quiet);
+  let uid: string;
+
+  if (quiet) {
+    const user = auth.currentUser;
+    if (!user?.uid || user.emailVerified !== true) {
+      return false;
+    }
+    uid = user.uid;
+  } else {
+    uid = assertVerifiedAuth('upgrade legacy event record');
+  }
+
+  if (!quiet && auth.currentUser) {
+    await auth.currentUser.getIdToken(true);
+  }
+
+  const eventRef = doc(db, 'events', LEGACY_FSD_EVENT_ID);
+  try {
+    const [snap, callerIsAdmin] = await Promise.all([
+      readDocServerFirst(eventRef),
+      checkCallerIsAdmin(uid),
+    ]);
+    if (!snap.exists()) return false;
+
+    const existing = snap.data() as Partial<EventItem>;
+    const targetTitle = 'Faisalabad International Cricket Tournament 2027';
+    const targetCity = 'Faisalabad';
+    const targetCountry = 'PK';
+    const targetVenue = 'Faisalabad Cricket Ground';
+    const targetDate = '2027-02-15';
+    const targetCategory = 'Cricket';
+    const targetGroup = 'SPORTS';
+    const targetFormat = 'tournament';
+    const targetOrganizerName = 'Mubashar Sound & Electronics';
+    const targetStatus = 'published';
+
+    const needsUpgrade =
+      existing.title !== targetTitle ||
+      existing.city !== targetCity ||
+      existing.country !== targetCountry ||
+      existing.venue !== targetVenue ||
+      existing.eventDate !== targetDate ||
+      existing.category !== targetCategory ||
+      existing.categoryGroup !== targetGroup ||
+      existing.eventFormat !== targetFormat ||
+      existing.status !== targetStatus ||
+      (callerIsAdmin && existing.organizerName !== targetOrganizerName);
+
+    if (!needsUpgrade) return false;
+
+    const isOwner = existing.organizerId === uid;
+    if (!callerIsAdmin && !isOwner) {
+      if (quiet) return false;
+      throw new Error('Permission denied: Only an approved organizer owner or Super Admin can upgrade this event.');
+    }
+
+    if (quiet && auth.currentUser) {
+      await auth.currentUser.getIdToken(true);
+    }
+
+    const updatePayload: Record<string, unknown> = {
+      title: targetTitle,
+      city: targetCity,
+      country: targetCountry,
+      venue: targetVenue,
+      eventDate: targetDate,
+      category: targetCategory,
+      categoryGroup: targetGroup,
+      eventFormat: targetFormat,
+      festivalMeta: deleteField(),
+      status: targetStatus,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // Only Super Admin is permitted by Firestore rules to modify organizerName on existing events
+    if (callerIsAdmin) {
+      updatePayload.organizerName = targetOrganizerName;
+    }
+
+    await updateDoc(eventRef, updatePayload);
+    await readDocServerFirst(eventRef);
+    return true;
+  } catch (err) {
+    if (quiet) {
+      return false;
+    }
+    handleFirestoreError(err, OperationType.UPDATE, `events/${LEGACY_FSD_EVENT_ID}`);
   }
 }
 
@@ -1891,24 +2299,48 @@ export async function registerPlayerForTournament(input: {
   teamName?: string;
   division?: string;
   country: string;
-  entryFeePaid: boolean;
+  entryFeePaid?: boolean;
   ticketId?: string;
 }): Promise<void> {
   const uid = assertVerifiedAuth('register as a tournament player');
+  const tag = input.gamerOrPlayerTag.trim().slice(0, 64);
+  if (tag.length < 2) {
+    throw new Error('Player / Gamer Tag must be at least 2 characters.');
+  }
   const now = new Date().toISOString();
   const playerId = makeId('plr');
   try {
+    const [eventSnap, existingSnap, callerIsAdmin] = await Promise.all([
+      readDocServerFirst(doc(db, 'events', input.eventId)),
+      getDocs(query(collection(db, 'players'), where('userId', '==', uid), where('eventId', '==', input.eventId))),
+      checkCallerIsAdmin(uid),
+    ]);
+    if (!eventSnap.exists()) {
+      throw new Error('Selected tournament was not found.');
+    }
+    const evt = eventSnap.data() as EventItem;
+    if (evt.status !== 'published' && !callerIsAdmin) {
+      throw new Error(`Registrations are currently closed (${evt.status}).`);
+    }
+    const duplicate = existingSnap.docs.some(
+      (d) => (d.data() as PlayerRegistration).gamerOrPlayerTag.trim().toLowerCase() === tag.toLowerCase()
+    );
+    if (duplicate) {
+      throw new Error(`Player tag "${tag}" is already registered for this tournament.`);
+    }
+
+    const isAdminPaid = callerIsAdmin && Boolean(input.entryFeePaid);
     const playerDoc: PlayerRegistration = {
       id: playerId,
       userId: uid,
       eventId: input.eventId,
-      gamerOrPlayerTag: input.gamerOrPlayerTag.slice(0, 64),
-      teamName: (input.teamName || '').slice(0, 80),
-      division: (input.division || 'Open Qualifier').slice(0, 60),
+      gamerOrPlayerTag: tag,
+      teamName: (input.teamName || '').trim().slice(0, 80),
+      division: (input.division || 'Open Qualifier').trim().slice(0, 60),
       country: input.country,
-      entryFeePaid: input.entryFeePaid,
-      ticketId: input.ticketId || '',
-      status: input.entryFeePaid ? 'confirmed' : 'pending',
+      entryFeePaid: isAdminPaid,
+      ticketId: (input.ticketId || '').trim().slice(0, 128),
+      status: isAdminPaid ? 'confirmed' : 'pending',
       matchSlot: 'Bracket Pending Assignment',
       createdAt: now,
       updatedAt: now,
@@ -2280,17 +2712,22 @@ export async function fetchOrganizerPlayers(eventIds: string[]): Promise<PlayerR
   try {
     const snaps = await Promise.all(
       eventIds.map((evtId) =>
-        getDocs(
-          query(
-            collection(db, 'players'),
-            where('eventId', '==', evtId),
-            where('status', 'in', ['confirmed', 'checked_in'])
-          )
-        )
+        getDocs(query(collection(db, 'players'), where('eventId', '==', evtId)))
       )
     );
     const results = snaps.flatMap((s) => s.docs.map((d) => d.data() as PlayerRegistration));
     return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'players');
+  }
+}
+
+export async function fetchMyPlayerRegistrations(uid: string): Promise<PlayerRegistration[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'players'), where('userId', '==', uid)));
+    return snap.docs
+      .map((d) => d.data() as PlayerRegistration)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'players');
   }
@@ -2310,6 +2747,710 @@ export async function updatePlayerRegistrationStatus(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `players/${playerId}`);
   }
+}
+
+export function normalizeTeamKey(teamName: string): string {
+  const raw = teamName.trim().toLowerCase();
+  const slug = raw
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  if (slug.length >= 2) return slug;
+  let hash = 0;
+  for (let i = 0; i < raw.length; i++) {
+    hash = (hash * 31 + raw.charCodeAt(i)) >>> 0;
+  }
+  return `team_${hash.toString(36)}`;
+}
+
+export function buildDeterministicTeamId(eventId: string, teamName: string): string {
+  const safeEvt = eventId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const key = normalizeTeamKey(teamName).slice(0, 60);
+  return `tm_${safeEvt}_${key}`.slice(0, 120);
+}
+
+export function isValidCalendarDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+export function isValidTime24(timeStr: string): boolean {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(timeStr);
+}
+
+export async function registerTournamentTeam(input: {
+  eventId: string;
+  teamName: string;
+  captainName: string;
+  captainTag: string;
+  contactEmail: string;
+  contactPhone: string;
+  division: string;
+  country: string;
+  players: string[];
+  notes?: string;
+}): Promise<TournamentTeamRegistration> {
+  const uid = assertVerifiedAuth('register a tournament team');
+  const teamName = input.teamName.trim();
+  const captainName = input.captainName.trim();
+  const captainTag = input.captainTag.trim();
+  const contactEmail = input.contactEmail.trim();
+  const contactPhone = input.contactPhone.trim();
+  const division = (input.division || 'Open Bracket').trim().slice(0, 60);
+  const country = input.country.trim();
+  const cleanPlayers = Array.from(
+    new Set(
+      input.players
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0)
+        .map((p) => p.slice(0, 80))
+    )
+  ).slice(0, 25);
+
+  if (teamName.length < 2 || teamName.length > 80) {
+    throw new Error('Team name must be between 2 and 80 characters.');
+  }
+  if (captainName.length < 2 || captainName.length > 120) {
+    throw new Error('Captain full name must be between 2 and 120 characters.');
+  }
+  if (captainTag.length < 2 || captainTag.length > 64) {
+    throw new Error('Captain player tag must be between 2 and 64 characters.');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(contactEmail) || contactEmail.length > 200) {
+    throw new Error('Enter a valid captain contact email address.');
+  }
+  const digits = contactPhone.replace(/\D/g, '').length;
+  if (contactPhone.length < 7 || contactPhone.length > 32 || digits < 7 || digits > 15) {
+    throw new Error('Enter a valid captain contact phone number (7–15 digits).');
+  }
+  if (cleanPlayers.length < 1) {
+    throw new Error('Add at least 1 player to the team roster.');
+  }
+
+  const teamKey = normalizeTeamKey(teamName);
+  const teamId = buildDeterministicTeamId(input.eventId, teamName);
+  const now = new Date().toISOString();
+
+  try {
+    const [eventSnap, myTeamsSnap, userSnap] = await Promise.all([
+      readDocServerFirst(doc(db, 'events', input.eventId)),
+      getDocs(query(collection(db, 'tournament_teams'), where('userId', '==', uid))),
+      readDocServerFirst(doc(db, 'users', uid)),
+    ]);
+
+    if (userSnap.exists()) {
+      const uProf = userSnap.data() as UserProfile;
+      if (uProf.status === 'suspended') {
+        throw new Error('Your account is suspended and cannot register a tournament team.');
+      }
+      if (uProf.status === 'pending_kyc') {
+        throw new Error('Your account is pending activation before registering a tournament team.');
+      }
+    }
+
+    if (!eventSnap.exists()) {
+      throw new Error('Selected tournament could not be found.');
+    }
+    const evt = eventSnap.data() as EventItem;
+    const isTournament =
+      evt.eventFormat === 'tournament' ||
+      (!evt.eventFormat && (evt.categoryGroup === 'SPORTS' || evt.categoryGroup === 'GAMING'));
+    if (!isTournament) {
+      throw new Error('Team registration is only available for tournament events.');
+    }
+    if (evt.status !== 'published') {
+      throw new Error(`Team registration is closed while event status is "${evt.status}".`);
+    }
+
+    const myDuplicate = myTeamsSnap.docs.some((d) => {
+      const t = d.data() as TournamentTeamRegistration;
+      return t.eventId === input.eventId && (t.teamKey === teamKey || t.id === teamId) && t.status !== 'rejected';
+    });
+    if (myDuplicate) {
+      throw new Error(`Team "${teamName}" is already registered by your account for this tournament.`);
+    }
+
+    const rejectedDoc = myTeamsSnap.docs.find((d) => {
+      const t = d.data() as TournamentTeamRegistration;
+      return d.id === teamId && t.status === 'rejected';
+    });
+
+    const lineupDuplicate = (evt.participatingTeams || []).some(
+      (existingName) => normalizeTeamKey(existingName) === teamKey
+    );
+    if (lineupDuplicate) {
+      throw new Error(`Team "${teamName}" is already registered in this tournament.`);
+    }
+
+    const teamDoc: TournamentTeamRegistration = {
+      id: teamId,
+      userId: uid,
+      eventId: input.eventId,
+      organizerId: evt.organizerId,
+      teamName,
+      teamKey,
+      captainName,
+      captainTag,
+      contactEmail,
+      contactPhone,
+      division,
+      country: country || 'PK',
+      players: cleanPlayers,
+      ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
+      status: 'pending',
+      matchSlot: 'Pending Approval',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    if (rejectedDoc) {
+      await deleteDoc(doc(db, 'tournament_teams', teamId));
+    }
+
+    try {
+      await setDoc(doc(db, 'tournament_teams', teamId), teamDoc);
+    } catch (writeErr: unknown) {
+      const code = (writeErr as { code?: string })?.code;
+      if (code === 'permission-denied' || code === 'already-exists') {
+        throw new Error(`Team "${teamName}" is already registered for this tournament.`);
+      }
+      throw writeErr;
+    }
+
+    return teamDoc;
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('already registered') ||
+        err.message.includes('suspended') ||
+        err.message.includes('pending activation') ||
+        err.message.includes('Team registration is'))
+    ) {
+      throw err;
+    }
+    handleFirestoreError(err, OperationType.CREATE, `tournament_teams/${teamId}`);
+  }
+}
+
+export async function reviewTournamentTeam(input: {
+  team: TournamentTeamRegistration;
+  status: TournamentTeamStatus;
+  matchSlot?: string;
+  reviewNote?: string;
+}): Promise<void> {
+  assertVerifiedAuth('review tournament team registration');
+  const now = new Date().toISOString();
+  const nextSlot = resolveMatchSlotOnReview(input.matchSlot ?? input.team.matchSlot, input.status);
+  const nextNote = (input.reviewNote ?? input.team.reviewNote ?? '').trim().slice(0, 240);
+
+  try {
+    await updateDoc(doc(db, 'tournament_teams', input.team.id), {
+      status: input.status,
+      matchSlot: nextSlot,
+      ...(nextNote ? { reviewNote: nextNote } : {}),
+      updatedAt: now,
+    });
+
+    if (input.status === 'approved') {
+      const eventRef = doc(db, 'events', input.team.eventId);
+      const evtSnap = await readDocServerFirst(eventRef);
+      if (evtSnap.exists()) {
+        const evt = evtSnap.data() as EventItem;
+        const currentTeams = Array.isArray(evt.participatingTeams) ? evt.participatingTeams : [];
+        const existsInList = currentTeams.some(
+          (name) => normalizeTeamKey(name) === normalizeTeamKey(input.team.teamName)
+        );
+        if (!existsInList && currentTeams.length < 24) {
+          await updateDoc(eventRef, {
+            participatingTeams: [...currentTeams, input.team.teamName],
+            updatedAt: now,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `tournament_teams/${input.team.id}`);
+  }
+}
+
+export async function deleteTournamentTeam(teamId: string): Promise<void> {
+  assertVerifiedAuth('remove tournament team registration');
+  try {
+    await deleteDoc(doc(db, 'tournament_teams', teamId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `tournament_teams/${teamId}`);
+  }
+}
+
+export function subscribeMyTournamentTeams(
+  uid: string,
+  onTeams: (teams: TournamentTeamRegistration[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'tournament_teams'), where('userId', '==', uid)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as TournamentTeamRegistration)
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      onTeams(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tournament_teams');
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+        else console.error(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeOrganizerTournamentTeams(
+  organizerId: string,
+  onTeams: (teams: TournamentTeamRegistration[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'tournament_teams'), where('organizerId', '==', organizerId)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as TournamentTeamRegistration)
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      onTeams(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tournament_teams');
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+        else console.error(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeAllTournamentTeams(
+  onTeams: (teams: TournamentTeamRegistration[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'tournament_teams'),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as TournamentTeamRegistration)
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+      onTeams(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tournament_teams');
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+        else console.error(wrapped);
+      }
+    }
+  );
+}
+
+function validateAndCheckMatchConflicts(
+  candidate: {
+    matchId?: string;
+    roundName: string;
+    matchNumber: number;
+    teamAName: string;
+    teamBName: string;
+    matchDate: string;
+    matchTime: string;
+    venue: string;
+    status: TournamentMatchStatus;
+  },
+  existingMatches: TournamentMatch[]
+): void {
+  const round = candidate.roundName.trim();
+  const teamA = candidate.teamAName.trim();
+  const teamB = candidate.teamBName.trim();
+  const venue = candidate.venue.trim();
+  if (round.length < 2 || round.length > 64) {
+    throw new Error('Round / stage name must be between 2 and 64 characters.');
+  }
+  if (!Number.isInteger(candidate.matchNumber) || candidate.matchNumber < 1 || candidate.matchNumber > 500) {
+    throw new Error('Match number must be a whole number between 1 and 500.');
+  }
+  if (teamA.length < 2 || teamA.length > 80 || teamB.length < 2 || teamB.length > 80) {
+    throw new Error('Both competing teams must be between 2 and 80 characters.');
+  }
+  if (teamA.toLowerCase() === teamB.toLowerCase()) {
+    throw new Error('Team A and Team B cannot be the same team.');
+  }
+  if (!isValidCalendarDate(candidate.matchDate)) {
+    throw new Error('Enter a valid match calendar date (YYYY-MM-DD).');
+  }
+  if (!isValidTime24(candidate.matchTime)) {
+    throw new Error('Enter a valid 24-hour match time (HH:MM).');
+  }
+  const todayIso = new Date().toISOString().slice(0, 10);
+  if (
+    (candidate.status === 'scheduled' || candidate.status === 'live' || candidate.status === 'postponed') &&
+    candidate.matchDate < todayIso
+  ) {
+    throw new Error(`Match date (${candidate.matchDate}) cannot be in the past.`);
+  }
+  if (venue.length < 2 || venue.length > 160) {
+    throw new Error('Match venue must be between 2 and 160 characters.');
+  }
+
+  if (candidate.status === 'cancelled') return;
+
+  const keyA = normalizeTeamKey(teamA);
+  const keyB = normalizeTeamKey(teamB);
+  const venueKey = venue.toLowerCase();
+
+  for (const m of existingMatches) {
+    if (candidate.matchId && m.id === candidate.matchId) continue;
+    if (m.status === 'cancelled') continue;
+
+    const mKeyA = normalizeTeamKey(m.teamAName);
+    const mKeyB = normalizeTeamKey(m.teamBName);
+    const samePair = (mKeyA === keyA && mKeyB === keyB) || (mKeyA === keyB && mKeyB === keyA);
+
+    if (samePair && m.roundName.trim().toLowerCase() === round.toLowerCase()) {
+      throw new Error(`Duplicate match: "${teamA} vs ${teamB}" is already scheduled in ${round}.`);
+    }
+
+    if (m.matchDate === candidate.matchDate && m.matchTime === candidate.matchTime) {
+      if (mKeyA === keyA || mKeyB === keyA) {
+        throw new Error(`Schedule conflict: "${teamA}" already has a match at ${candidate.matchDate} ${candidate.matchTime}.`);
+      }
+      if (mKeyA === keyB || mKeyB === keyB) {
+        throw new Error(`Schedule conflict: "${teamB}" already has a match at ${candidate.matchDate} ${candidate.matchTime}.`);
+      }
+      if (m.venue.trim().toLowerCase() === venueKey) {
+        throw new Error(`Venue conflict: "${venue}" is already booked at ${candidate.matchDate} ${candidate.matchTime}.`);
+      }
+    }
+  }
+}
+
+export async function createTournamentMatch(
+  input: {
+    eventId: string;
+    roundName: string;
+    matchNumber: number;
+    teamAId?: string;
+    teamAName: string;
+    teamBId?: string;
+    teamBName: string;
+    matchDate: string;
+    matchTime: string;
+    venue: string;
+    status?: TournamentMatchStatus;
+    scoreSummary?: string;
+    notes?: string;
+    bracketSlotId?: string;
+  },
+  transportDeps?: BackendTransportDeps
+): Promise<TournamentMatch> {
+  if (!transportDeps?.getIdToken) {
+    assertVerifiedAuth('create a tournament match');
+  }
+  const status: TournamentMatchStatus = input.status || 'scheduled';
+
+  const existingSnap = await getDocs(
+    query(collection(db, 'tournament_matches'), where('eventId', '==', input.eventId))
+  ).catch(() => null);
+  if (existingSnap) {
+    const existingMatches = existingSnap.docs.map((d) => d.data() as TournamentMatch);
+    validateAndCheckMatchConflicts(
+      {
+        roundName: input.roundName,
+        matchNumber: input.matchNumber,
+        teamAName: input.teamAName,
+        teamBName: input.teamBName,
+        matchDate: input.matchDate,
+        matchTime: input.matchTime,
+        venue: input.venue,
+        status,
+      },
+      existingMatches
+    );
+  }
+
+  const scoreValidationError = validateMatchScoreSummary(input.scoreSummary);
+  if (scoreValidationError) {
+    throw new Error(scoreValidationError);
+  }
+  const scoreCreateField = buildMatchScoreCreateField(input.scoreSummary);
+
+  return createTournamentMatchViaBackend(
+    {
+      eventId: input.eventId,
+      roundName: input.roundName.trim().slice(0, 64),
+      matchNumber: Math.floor(input.matchNumber),
+      teamAId: (input.teamAId || normalizeTeamKey(input.teamAName)).slice(0, 128),
+      teamAName: input.teamAName.trim().slice(0, 80),
+      teamBId: (input.teamBId || normalizeTeamKey(input.teamBName)).slice(0, 128),
+      teamBName: input.teamBName.trim().slice(0, 80),
+      matchDate: input.matchDate.trim(),
+      matchTime: input.matchTime.trim(),
+      venue: input.venue.trim().slice(0, 160),
+      status,
+      ...(scoreCreateField.scoreSummary ? { scoreSummary: scoreCreateField.scoreSummary } : {}),
+      ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 300) } : {}),
+      ...(input.bracketSlotId?.trim() ? { bracketSlotId: input.bracketSlotId.trim() } : {}),
+    },
+    transportDeps
+  );
+}
+
+export async function updateTournamentMatch(
+  match: TournamentMatch,
+  updates: Partial<
+    Pick<
+      TournamentMatch,
+      'roundName' | 'matchNumber' | 'teamAId' | 'teamAName' | 'teamBId' | 'teamBName' | 'matchDate' | 'matchTime' | 'venue' | 'status' | 'scoreSummary' | 'notes'
+    >
+  >,
+  transportDeps?: BackendTransportDeps
+): Promise<TournamentMatch> {
+  if (!transportDeps?.getIdToken) {
+    assertVerifiedAuth('update a tournament match');
+  }
+  const next = {
+    roundName: (updates.roundName ?? match.roundName).trim().slice(0, 64),
+    matchNumber: Math.floor(updates.matchNumber ?? match.matchNumber),
+    teamAId: (updates.teamAId ?? match.teamAId).slice(0, 128),
+    teamAName: (updates.teamAName ?? match.teamAName).trim().slice(0, 80),
+    teamBId: (updates.teamBId ?? match.teamBId).slice(0, 128),
+    teamBName: (updates.teamBName ?? match.teamBName).trim().slice(0, 80),
+    matchDate: (updates.matchDate ?? match.matchDate).trim(),
+    matchTime: (updates.matchTime ?? match.matchTime).trim(),
+    venue: (updates.venue ?? match.venue).trim().slice(0, 160),
+    status: updates.status ?? match.status,
+  };
+
+  const scoreValidationError =
+    updates.scoreSummary !== undefined ? validateMatchScoreSummary(updates.scoreSummary) : null;
+  if (scoreValidationError) {
+    throw new Error(scoreValidationError);
+  }
+  const scoreUpdateField = buildMatchScoreUpdateField(updates.scoreSummary, deleteField());
+
+  const existingSnap = await getDocs(
+    query(collection(db, 'tournament_matches'), where('eventId', '==', match.eventId))
+  ).catch(() => null);
+  if (existingSnap) {
+    const existingMatches = existingSnap.docs.map((d) => d.data() as TournamentMatch);
+    validateAndCheckMatchConflicts({ ...next, matchId: match.id }, existingMatches);
+  }
+
+  return updateTournamentMatchViaBackend(
+    match.eventId,
+    match.id,
+    {
+      ...next,
+      ...('scoreSummary' in scoreUpdateField
+        ? {
+            scoreSummary:
+              typeof scoreUpdateField.scoreSummary === 'string'
+                ? scoreUpdateField.scoreSummary
+                : '',
+          }
+        : {}),
+      ...(updates.notes !== undefined ? { notes: updates.notes.trim().slice(0, 300) } : {}),
+    },
+    transportDeps
+  );
+}
+
+export async function deleteTournamentMatch(
+  matchIdOrMatch: string | Pick<TournamentMatch, 'id' | 'eventId'>,
+  eventIdArg?: string,
+  transportDeps?: BackendTransportDeps
+): Promise<{ deleted: boolean; matchId: string }> {
+  if (!transportDeps?.getIdToken) {
+    assertVerifiedAuth('delete a tournament match');
+  }
+  const matchId = typeof matchIdOrMatch === 'string' ? matchIdOrMatch : matchIdOrMatch.id;
+  const eventId =
+    typeof matchIdOrMatch === 'string' ? (eventIdArg || '').trim() : matchIdOrMatch.eventId;
+
+  if (!eventId) {
+    throw new Error('Event ID is required to delete a tournament match via the dedicated backend.');
+  }
+
+  return deleteTournamentMatchViaBackend(eventId, matchId, transportDeps);
+}
+
+export async function confirmTournamentWinnerAdvancement(
+  input: ConfirmWinnerAdvancementInput,
+  transportDeps?: BackendTransportDeps
+): Promise<ConfirmWinnerAdvancementResponse> {
+  if (!transportDeps?.getIdToken) {
+    assertVerifiedAuth('confirm tournament winner advancement');
+  }
+  return confirmWinnerAdvancementViaBackend(input, transportDeps);
+}
+
+export async function reverseTournamentWinnerAdvancement(
+  input: ReverseWinnerAdvancementInput,
+  transportDeps?: BackendTransportDeps
+): Promise<ReverseWinnerAdvancementResponse> {
+  if (!transportDeps?.getIdToken) {
+    assertVerifiedAuth('reverse tournament winner advancement');
+  }
+  return reverseWinnerAdvancementViaBackend(input, transportDeps);
+}
+
+export function subscribeTournamentMatches(
+  eventId: string,
+  onMatches: (matches: TournamentMatch[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'tournament_matches'), where('eventId', '==', eventId)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as TournamentMatch)
+        .sort(
+          (a, b) =>
+            (a.matchDate || '').localeCompare(b.matchDate || '') ||
+            (a.matchTime || '').localeCompare(b.matchTime || '') ||
+            (a.matchNumber ?? 0) - (b.matchNumber ?? 0)
+        );
+      onMatches(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tournament_matches');
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+        else console.error(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeOrganizerTournamentMatches(
+  organizerId: string,
+  onMatches: (matches: TournamentMatch[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, 'tournament_matches'), where('organizerId', '==', organizerId)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as TournamentMatch)
+        .sort(
+          (a, b) =>
+            (a.matchDate || '').localeCompare(b.matchDate || '') ||
+            (a.matchTime || '').localeCompare(b.matchTime || '') ||
+            (a.matchNumber ?? 0) - (b.matchNumber ?? 0)
+        );
+      onMatches(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tournament_matches');
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+        else console.error(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeAllTournamentMatches(
+  onMatches: (matches: TournamentMatch[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'tournament_matches'),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as TournamentMatch)
+        .sort(
+          (a, b) =>
+            (a.matchDate || '').localeCompare(b.matchDate || '') ||
+            (a.matchTime || '').localeCompare(b.matchTime || '') ||
+            (a.matchNumber ?? 0) - (b.matchNumber ?? 0)
+        );
+      onMatches(list);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'tournament_matches');
+      } catch (wrapped) {
+        if (onError) onError(wrapped);
+        else console.error(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeTournamentAdvancements(
+  eventId: string,
+  onAdvancements: (advancements: TournamentAdvancementRecord[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  if (!eventId) {
+    onAdvancements([]);
+    return () => {};
+  }
+  return onSnapshot(
+    query(collection(db, 'tournament_advancements'), where('eventId', '==', eventId)),
+    (snap) => {
+      onAdvancements(snap.docs.map((d) => d.data() as TournamentAdvancementRecord));
+    },
+    (err) => {
+      if (onError) onError(err);
+      else onAdvancements([]);
+    }
+  );
+}
+
+export function subscribeTournamentSlotClaims(
+  eventId: string,
+  onClaims: (claims: TournamentSlotClaimRecord[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  if (!eventId) {
+    onClaims([]);
+    return () => {};
+  }
+  return onSnapshot(
+    query(collection(db, 'tournament_slot_claims'), where('eventId', '==', eventId)),
+    (snap) => {
+      onClaims(snap.docs.map((d) => d.data() as TournamentSlotClaimRecord));
+    },
+    (err) => {
+      if (onError) onError(err);
+      else onClaims([]);
+    }
+  );
+}
+
+export function subscribeTournamentBracketConfig(
+  eventId: string,
+  onConfig: (config: TournamentBracketConfigRecord | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  if (!eventId) {
+    onConfig(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'tournament_bracket_configs', eventId),
+    (snap) => {
+      onConfig(snap.exists() ? (snap.data() as TournamentBracketConfigRecord) : null);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else onConfig(null);
+    }
+  );
 }
 
 export async function toggleCouponActive(couponId: string, active: boolean): Promise<void> {
@@ -2490,6 +3631,17 @@ export async function adminUpdateOrganizerStatus(
 }
 
 export async function fetchAdminDashboardData() {
+  const failedCollections: string[] = [];
+  const safeGetDocs = async (name: string) => {
+    try {
+      return await getDocs(collection(db, name));
+    } catch (err) {
+      console.warn(`Admin dashboard read failed for ${name}:`, err);
+      failedCollections.push(name);
+      return { docs: [] as never[] };
+    }
+  };
+
   try {
     const [
       usersSnap,
@@ -2503,16 +3655,16 @@ export async function fetchAdminDashboardData() {
       auditsSnap,
       ticketsSnap,
     ] = await Promise.all([
-      getDocs(collection(db, 'users')),
-      getDocs(collection(db, 'organizers')),
-      getDocs(collection(db, 'events')),
-      getDocs(collection(db, 'bookings')),
-      getDocs(collection(db, 'payments')),
-      getDocs(collection(db, 'refunds')),
-      getDocs(collection(db, 'payouts')),
-      getDocs(collection(db, 'reviews')),
-      getDocs(collection(db, 'audit_logs')),
-      getDocs(collection(db, 'tickets')),
+      safeGetDocs('users'),
+      safeGetDocs('organizers'),
+      safeGetDocs('events'),
+      safeGetDocs('bookings'),
+      safeGetDocs('payments'),
+      safeGetDocs('refunds'),
+      safeGetDocs('payouts'),
+      safeGetDocs('reviews'),
+      safeGetDocs('audit_logs'),
+      safeGetDocs('tickets'),
     ]);
 
     return {
@@ -2520,22 +3672,23 @@ export async function fetchAdminDashboardData() {
       organizers: organizersSnap.docs.map((d) => d.data() as OrganizerProfile),
       events: eventsSnap.docs
         .map((d) => d.data() as EventItem)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
       bookings: bookingsSnap.docs
         .map((d) => d.data() as BookingRecord)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
       payments: paymentsSnap.docs
         .map((d) => d.data() as PaymentRecord)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
       refunds: refundsSnap.docs.map((d) => d.data() as RefundRecord),
       payouts: payoutsSnap.docs.map((d) => d.data() as PayoutRecord),
       reviews: reviewsSnap.docs.map((d) => d.data() as ReviewRecord),
       auditLogs: auditsSnap.docs
         .map((d) => d.data() as AuditLogRecord)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
       tickets: ticketsSnap.docs
         .map((d) => d.data() as TicketRecord)
-        .sort((a, b) => b.purchasedAt.localeCompare(a.purchasedAt)),
+        .sort((a, b) => (b.purchasedAt || '').localeCompare(a.purchasedAt || '')),
+      failedCollections,
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'admin_dashboard');
@@ -2685,8 +3838,9 @@ export async function inspectCurrentAccountDiagnostics(): Promise<AccountDiagnos
 
   const effectiveIsAdmin =
     emailVerified &&
-    ((isBootstrapEmail) ||
-      (accountStatus === 'active' && (hasAdminDoc || assignedRole === 'super_admin')));
+    profileExists &&
+    accountStatus === 'active' &&
+    (hasAdminDoc || assignedRole === 'super_admin');
 
   const canCreateEvents =
     emailVerified &&
@@ -2815,10 +3969,13 @@ export async function initializeBootstrapSuperAdmin(): Promise<{
     });
 
     await batch.commit();
-    await seedInitialMarketplaceCatalog(uid);
+    await seedInitialMarketplaceCatalog(uid, { forceSync: true, throwIfNotAdmin: true });
     const diagnostics = await inspectCurrentAccountDiagnostics();
     return { profile: superProfile, diagnostics };
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith('{')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `admins/${uid}`);
   }
 }
@@ -2935,16 +4092,17 @@ export async function runAdminPermissionsSelfTest(): Promise<AdminPermissionTest
     ];
   }
 
+  await user.getIdToken(true);
   results.push({
     name: '1. Firebase Auth & Verification',
     passed: true,
-    detail: `UID ${user.uid} (${user.email || 'no-email'}) verified`,
+    detail: `UID ${user.uid} (${user.email || 'no-email'}) verified (fresh ID token)`,
   });
 
   const diag = await inspectCurrentAccountDiagnostics();
   results.push({
     name: '2. Super Admin Profile & /admins Registry',
-    passed: diag.effectiveIsAdmin && diag.profileExists && !diag.isSuspended,
+    passed: diag.effectiveIsAdmin && diag.profileExists && diag.hasAdminDoc && !diag.isSuspended,
     detail: `role=${diag.assignedRole}, status=${diag.accountStatus}, adminDoc=${diag.hasAdminDoc ? 'present' : 'missing'}`,
   });
 
@@ -2965,7 +4123,28 @@ export async function runAdminPermissionsSelfTest(): Promise<AdminPermissionTest
   await runReadCheck('4. Admin Organizers Directory Read', async () => (await getDocs(collection(db, 'organizers'))).size);
   await runReadCheck('5. Admin Audit Logs Read', async () => (await getDocs(collection(db, 'audit_logs'))).size);
 
-  // Live workflow verification using real production functions + cleanup
+  try {
+    const seedRes = await seedInitialMarketplaceCatalog(user.uid, {
+      forceSync: false,
+      throwIfNotAdmin: true,
+    });
+    const sentinelSnap = await getDoc(doc(db, 'system_meta', 'catalog_seed_v1'));
+    results.push({
+      name: '5b. Catalog Sentinel & Seed Initialization',
+      passed: sentinelSnap.exists() && sentinelSnap.data()?.initialized === true,
+      detail: seedRes.alreadyInitialized
+        ? 'Catalog already initialized (system_meta/catalog_seed_v1 verified, skipped redundant writes)'
+        : `Seeded ${seedRes.createdEventsCount} events, ${seedRes.createdTiersCount} tiers, ${seedRes.createdRulesCount} rules`,
+    });
+  } catch (err) {
+    results.push({
+      name: '5b. Catalog Sentinel & Seed Initialization',
+      passed: false,
+      detail: err instanceof Error ? err.message : 'Catalog initialization denied',
+    });
+  }
+
+  // Live workflow verification using real production functions + try/finally cleanup
   let createdEventId: string | null = null;
   try {
     createdEventId = await createEventWithTiers(
@@ -3011,6 +4190,7 @@ export async function runAdminPermissionsSelfTest(): Promise<AdminPermissionTest
     await updateEventDetails(createdEventId, {
       title: 'Admin Workflow Verification Event (Edited)',
       venue: 'Verification Arena Main Hall',
+      organizerName: `${diag.profile?.fullName || 'Super Admin'} Official`.slice(0, 140),
     });
     await updateEventStatus(createdEventId, 'published');
     results.push({
@@ -3039,35 +4219,336 @@ export async function runAdminPermissionsSelfTest(): Promise<AdminPermissionTest
       passed: true,
       detail: `Verified inventory transaction lifecycle on ${createdEventId}`,
     });
-
-    const [tiersSnap, rulesSnap] = await Promise.all([
-      getDocs(query(collection(db, 'ticket_types'), where('eventId', '==', createdEventId))),
-      getDocs(query(collection(db, 'event_rules'), where('eventId', '==', createdEventId))),
-    ]);
-    const cleanupBatch = writeBatch(db);
-    rulesSnap.docs.forEach((d) => cleanupBatch.delete(d.ref));
-    tiersSnap.docs.forEach((d) => cleanupBatch.delete(d.ref));
-    cleanupBatch.delete(doc(db, 'events', createdEventId));
-    await cleanupBatch.commit();
+  } catch (err) {
     results.push({
-      name: '9. Admin Delete Cleanup & Audit Log',
-      passed: true,
-      detail: 'Cleaned up temporary test event, tiers, and rules cleanly',
+      name: '6-8. Event / Publish / Inventory Workflow Test',
+      passed: false,
+      detail: formatPermissionError(err, 'Write permission denied'),
+    });
+  } finally {
+    if (createdEventId) {
+      try {
+        const [tiersSnap, rulesSnap] = await Promise.all([
+          getDocs(query(collection(db, 'ticket_types'), where('eventId', '==', createdEventId))),
+          getDocs(query(collection(db, 'event_rules'), where('eventId', '==', createdEventId))),
+        ]);
+        const cleanupBatch = writeBatch(db);
+        rulesSnap.docs.forEach((d) => cleanupBatch.delete(d.ref));
+        tiersSnap.docs.forEach((d) => cleanupBatch.delete(d.ref));
+        cleanupBatch.delete(doc(db, 'events', createdEventId));
+        await cleanupBatch.commit();
+        results.push({
+          name: '9. Admin Delete Cleanup & Audit Log',
+          passed: true,
+          detail: 'Cleaned up temporary test event, tiers, and rules cleanly',
+        });
+      } catch (cleanupErr) {
+        results.push({
+          name: '9. Admin Delete Cleanup & Audit Log',
+          passed: false,
+          detail: formatPermissionError(cleanupErr, 'Failed cleaning up temporary test event'),
+        });
+      }
+    }
+  }
+
+  // 10. Faithful Legacy Schema + 11-Field Edit Modal Test (does NOT touch evt_46762d8fd9f349)
+  const legacyCloneId = makeId('evt');
+  const legacyCloneRef = doc(db, 'events', legacyCloneId);
+  const legacyCloneDoc = {
+    id: legacyCloneId,
+    organizerId: user.uid,
+    organizerName: "Mubshar sound' Technical",
+    title: 'fsd',
+    shortDescription: '',
+    categoryGroup: 'SPORTS',
+    category: 'Cricket',
+    description:
+      "Get ready for an exciting cricket tournament featuring talented teams, thrilling matches, and unforgettable moments! Join us for an action-packed competition where teams compete for victory, glory, and the championship title.\n\nEnjoy exciting cricket action, outstanding performances, sportsmanship, and a fantastic atmosphere. Register your team, book your tickets, and be part of this amazing cricket event!\n\n**Highlights:**\n- Competitive cricket matches\n- Multiple participating teams\n- Exciting championship final\n- Trophies and prizes for winners\n- Family-friendly sports atmosphere\n\nDon't miss the action. Be there and support your favorite team!",
+    posterUrl: '/src/assets/images/poster_cricket_clash_1795959371627.jpg',
+    galleryUrls: [
+      '/src/assets/images/poster_cricket_clash_1795959371627.jpg',
+      '/src/assets/images/hero_stadium_night_1795959371862.jpg',
+    ],
+    participatingTeams: [],
+    highlights: [],
+    country: 'US',
+    city: 'New York',
+    venue: 'hall',
+    eventDate: '2027-02-15',
+    eventTime: '19:00',
+    doorsOpenTime: '17:30',
+    saleStartDate: '2026-11-29',
+    saleEndDate: '2027-02-15',
+    baseCurrency: 'USD',
+    basePrice: 0,
+    totalQuantity: 600,
+    soldQuantity: 0,
+    status: 'published',
+    featured: false,
+    trending: true,
+    refundPolicy: 'flexible',
+    minimumAge: 0,
+    ageRestrictionNote: '',
+    contactEmail: 'www.mabsharsound@gmail.com',
+    contactPhone: '',
+    contactWebsite: '',
+    taxRatePct: 8.25,
+    licenseCode: 'US-ORG-859',
+    ratingAvg: 5,
+    reviewCount: 0,
+    createdAt: '2026-12-06T16:06:16.631Z',
+    updatedAt: '2026-12-06T16:06:16.631Z',
+  };
+
+  let legacyCloneCreated = false;
+  try {
+    await setDoc(legacyCloneRef, legacyCloneDoc);
+    legacyCloneCreated = true;
+
+    await updateEventDetails(legacyCloneId, {
+      title: 'Faisalabad International Cricket Tournament 2027',
+      city: 'Faisalabad',
+      country: 'PK',
+      venue: 'Faisalabad Cricket Ground',
+      eventDate: '2027-02-15',
+      categoryGroup: 'SPORTS',
+      category: 'Cricket',
+      eventFormat: 'tournament',
+      organizerName: 'Mubashar Sound & Electronics',
+      status: 'published',
     });
 
+    const updatedSnap = await getDocFromServer(legacyCloneRef);
+    const updatedData = updatedSnap.data() as Partial<EventItem> | undefined;
+    const verified =
+      updatedSnap.exists() &&
+      updatedData?.title === 'Faisalabad International Cricket Tournament 2027' &&
+      updatedData?.city === 'Faisalabad' &&
+      updatedData?.country === 'PK' &&
+      updatedData?.venue === 'Faisalabad Cricket Ground' &&
+      updatedData?.eventFormat === 'tournament' &&
+      updatedData?.organizerName === 'Mubashar Sound & Electronics' &&
+      updatedData?.status === 'published';
+
+    results.push({
+      name: '10. Faithful Legacy Schema + 11-Field Edit Modal Update',
+      passed: Boolean(verified),
+      detail: verified
+        ? `Created exact legacy clone ${legacyCloneId} and verified 11-field Edit modal update on server`
+        : `Update did not persist expected fields on ${legacyCloneId}`,
+    });
+  } catch (err) {
+    const baseDetail = formatPermissionError(err, 'Faithful legacy schema test failed');
+    let isolationNote = '';
+    if (legacyCloneCreated) {
+      const probes: [string, Record<string, unknown>][] = [
+        ['title-only', { title: 'Faisalabad International Cricket Tournament 2027', updatedAt: new Date().toISOString() }],
+        ['eventFormat-only', { eventFormat: 'tournament', updatedAt: new Date().toISOString() }],
+        ['organizerName-only', { organizerName: 'Mubashar Sound & Electronics', updatedAt: new Date().toISOString() }],
+      ];
+      const probeResults: string[] = [];
+      for (const [label, payload] of probes) {
+        try {
+          await updateDoc(legacyCloneRef, payload);
+          probeResults.push(`${label}=OK`);
+        } catch (probeErr) {
+          probeResults.push(`${label}=FAIL(${formatPermissionError(probeErr, 'err')})`);
+        }
+      }
+      isolationNote = ` | Field probes: ${probeResults.join('; ')}`;
+    }
+    results.push({
+      name: '10. Faithful Legacy Schema + 11-Field Edit Modal Update',
+      passed: false,
+      detail: `${legacyCloneCreated ? 'Created clone OK, 11-field update failed' : 'Create legacy clone failed'}: ${baseDetail}${isolationNote}`,
+    });
+  } finally {
+    if (legacyCloneCreated) {
+      try {
+        await deleteDoc(legacyCloneRef);
+      } catch (cleanupErr) {
+        console.warn(`Cleanup warning for ${legacyCloneId}:`, cleanupErr);
+      }
+    }
+  }
+
+  // 10b. Single-Optional-Removal & Smallest-Set Threshold Proof from tri_age+phone+rating (temporary docs only, never touches evt_46762d8fd9f349)
+  const cloneFreshEventFields = (src: Record<string, unknown>): Record<string, unknown> =>
+    JSON.parse(JSON.stringify(src)) as Record<string, unknown>;
+
+  const omitKeys = (src: Record<string, unknown>, keys: string[]): Record<string, unknown> => {
+    const copy = cloneFreshEventFields(src);
+    keys.forEach((k) => delete copy[k]);
+    return copy;
+  };
+
+  const legacyNoExtraBase: Record<string, unknown> = {
+    ...omitKeys(legacyCloneDoc, [
+      'ageRestrictionNote',
+      'contactPhone',
+      'contactWebsite',
+      'licenseCode',
+      'ratingAvg',
+      'reviewCount',
+    ]),
+    taxRatePct: 0,
+  };
+
+  const triAgePhoneRating: Record<string, unknown> = {
+    ...cloneFreshEventFields(legacyNoExtraBase),
+    ageRestrictionNote: '',
+    contactPhone: '',
+    ratingAvg: 5,
+  };
+
+  const quadAgePhoneWebRating: Record<string, unknown> = {
+    ...cloneFreshEventFields(legacyNoExtraBase),
+    ageRestrictionNote: '',
+    contactPhone: '',
+    contactWebsite: '',
+    ratingAvg: 5,
+  };
+
+  const legacy10OptionalFields = [
+    'shortDescription',
+    'posterUrl',
+    'galleryUrls',
+    'participatingTeams',
+    'highlights',
+    'doorsOpenTime',
+    'featured',
+    'trending',
+    'minimumAge',
+    'contactEmail',
+  ] as const;
+
+  const controlledProbes: { label: string; docFields: Record<string, unknown> }[] = [
+    // Exact failing baseline
+    { label: '00_fail_tri_age+phone+rating', docFields: cloneFreshEventFields(triAgePhoneRating) },
+
+    // Remove each of the 10 legacy optional baseline fields individually (one at a time)
+    ...legacy10OptionalFields.map((field) => ({
+      label: `tri_drop_${field}`,
+      docFields: omitKeys(triAgePhoneRating, [field]),
+    })),
+
+    // Combinations of removed fields on tri_age+phone+rating
+    { label: 'tri_drop_featured+trending', docFields: omitKeys(triAgePhoneRating, ['featured', 'trending']) },
+    { label: 'tri_drop_doors+featured', docFields: omitKeys(triAgePhoneRating, ['doorsOpenTime', 'featured']) },
+    { label: 'tri_drop_poster+shortDesc', docFields: omitKeys(triAgePhoneRating, ['posterUrl', 'shortDescription']) },
+
+    // Threshold check on heavier 4-field quad (+22 ops) to verify smallest multi-field removal set
+    { label: 'quad_baseline_age+phone+web+rating', docFields: cloneFreshEventFields(quadAgePhoneWebRating) },
+    { label: 'quad_drop_featured', docFields: omitKeys(quadAgePhoneWebRating, ['featured']) },
+    { label: 'quad_drop_featured+trending', docFields: omitKeys(quadAgePhoneWebRating, ['featured', 'trending']) },
+    { label: 'quad_drop_doors+featured', docFields: omitKeys(quadAgePhoneWebRating, ['doorsOpenTime', 'featured']) },
+    { label: 'quad_drop_galleryUrls', docFields: omitKeys(quadAgePhoneWebRating, ['galleryUrls']) },
+    { label: 'quad_drop_highlights', docFields: omitKeys(quadAgePhoneWebRating, ['highlights']) },
+
+    // Data-type & value checks on tri_age+phone+rating (double vs int, non-empty vs empty strings)
+    { label: 'tri_doubleRating_4_5', docFields: { ...cloneFreshEventFields(triAgePhoneRating), ratingAvg: 4.5 } },
+    {
+      label: 'tri_nonEmptyAgePhone',
+      docFields: {
+        ...cloneFreshEventFields(triAgePhoneRating),
+        ageRestrictionNote: '18+ ID required',
+        contactPhone: '+923001234567',
+      },
+    },
+  ];
+
+  const describeFieldTypes = (obj: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(obj).map(([k, v]) => {
+        if (v === null) return [k, 'null'];
+        if (Array.isArray(v)) return [k, `array(${v.length})`];
+        if (typeof v === 'number') return [k, Number.isInteger(v) ? `int(${v})` : `double(${v})`];
+        if (typeof v === 'string') return [k, `string(len=${v.length})`];
+        return [k, `${typeof v}(${String(v)})`];
+      })
+    );
+
+  const runProbeBatch = async (
+    batch: { label: string; docFields: Record<string, unknown> }[]
+  ): Promise<string[]> =>
+    Promise.all(
+      batch.map(async (tc) => {
+        const probeId = makeId('evt');
+        const probeRef = doc(db, 'events', probeId);
+        const resourceData = { ...cloneFreshEventFields(tc.docFields), id: probeId };
+        const keyCount = Object.keys(resourceData).length;
+        const updatePayload = {
+          title: 'Faisalabad International Cricket Tournament 2027',
+          updatedAt: new Date().toISOString(),
+        };
+        const requestResourceData = { ...resourceData, ...updatePayload };
+        const typesSummary = describeFieldTypes(requestResourceData);
+        let created = false;
+        try {
+          await setDoc(probeRef, resourceData);
+          created = true;
+          await updateDoc(probeRef, updatePayload);
+          const line = `${tc.label}[k=${keyCount}]=PASS`;
+          console.info(`[10b Removal] ${line}`, {
+            probeId,
+            resourceData,
+            updatePayload,
+            requestResourceData,
+            typesSummary,
+          });
+          return line;
+        } catch (probeErr) {
+          const errCode =
+            typeof probeErr === 'object' && probeErr !== null && 'code' in probeErr
+              ? String((probeErr as { code?: unknown }).code)
+              : 'err';
+          const errMsg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          const line = `${tc.label}[k=${keyCount}]=${created ? 'UPD_FAIL' : 'CRT_FAIL'}(${errCode})`;
+          console.warn(`[10b Removal] ${line}: ${errMsg}`, {
+            probeId,
+            resourceData,
+            updatePayload,
+            requestResourceData,
+            typesSummary,
+          });
+          return line;
+        } finally {
+          if (created) {
+            try {
+              await deleteDoc(probeRef);
+            } catch {
+              // ignore cleanup warning
+            }
+          }
+        }
+      })
+    );
+
+  const bisectionOutcomes: string[] = [];
+  for (let idx = 0; idx < controlledProbes.length; idx += 10) {
+    const chunk = controlledProbes.slice(idx, idx + 10);
+    const chunkRes = await runProbeBatch(chunk);
+    bisectionOutcomes.push(...chunkRes);
+  }
+
+  const allBisectionPassed = bisectionOutcomes.every((o) => o.endsWith('=PASS'));
+  results.push({
+    name: '10b. Legacy Update Isolation Bisection',
+    passed: allBisectionPassed,
+    detail: bisectionOutcomes.join('\n'),
+  });
+
+  try {
     await logSecurityAudit(
       'ADMIN_PERMISSION_SELF_TEST',
       'admins',
       user.uid,
       'info',
-      'All Super Admin read/create/edit/publish/inventory/cleanup workflow checks passed.'
+      `Completed ${results.filter((r) => r.passed).length}/${results.length} Super Admin permission checks.`
     );
-  } catch (err) {
-    results.push({
-      name: '6-9. Event / Publish / Inventory Workflow Test',
-      passed: false,
-      detail: err instanceof Error ? err.message : 'Write permission denied',
-    });
+  } catch {
+    // Non-fatal audit write
   }
 
   return results;
