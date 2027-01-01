@@ -243,22 +243,22 @@ service cloud.firestore {
     function isValidTournamentMeta(m) {
       return m is map
         && m.keys().hasOnly(['tournamentName', 'gameOrSport', 'registrationDeadline', 'matchSchedule', 'tournamentRulesSummary', 'prizePool', 'entryFeeNote'])
-        && (!('tournamentName' in m) || isStr(m.tournamentName, 0, 160))
-        && (!('gameOrSport' in m) || isStr(m.gameOrSport, 0, 80))
-        && (!('registrationDeadline' in m) || isStr(m.registrationDeadline, 0, 40))
-        && (!('matchSchedule' in m) || isStr(m.matchSchedule, 0, 1000))
-        && (!('tournamentRulesSummary' in m) || isStr(m.tournamentRulesSummary, 0, 1500))
-        && (!('prizePool' in m) || isStr(m.prizePool, 0, 120))
-        && (!('entryFeeNote' in m) || isStr(m.entryFeeNote, 0, 200));
+        && m.get('tournamentName', '').matches('(?s)^.{0,160}$')
+        && m.get('gameOrSport', '').matches('(?s)^.{0,80}$')
+        && m.get('registrationDeadline', '').matches('(?s)^.{0,40}$')
+        && (!('matchSchedule' in m) || (m.matchSchedule is string && m.matchSchedule.size() <= 1000))
+        && (!('tournamentRulesSummary' in m) || (m.tournamentRulesSummary is string && m.tournamentRulesSummary.size() <= 1500))
+        && m.get('prizePool', '').matches('(?s)^.{0,120}$')
+        && m.get('entryFeeNote', '').matches('(?s)^.{0,200}$');
     }
 
     function isValidFestivalMeta(m) {
       return m is map
         && m.keys().hasOnly(['festivalName', 'festivalType', 'performers', 'scheduleSummary'])
-        && (!('festivalName' in m) || isStr(m.festivalName, 0, 160))
-        && (!('festivalType' in m) || isStr(m.festivalType, 0, 80))
+        && m.get('festivalName', '').matches('(?s)^.{0,160}$')
+        && m.get('festivalType', '').matches('(?s)^.{0,80}$')
         && (!('performers' in m) || (m.performers is list && m.performers.size() <= 30 && (m.performers.size() == 0 || m.performers[0] is string)))
-        && (!('scheduleSummary' in m) || isStr(m.scheduleSummary, 0, 1000));
+        && (!('scheduleSummary' in m) || (m.scheduleSummary is string && m.scheduleSummary.size() <= 1000));
     }
 
     function isValidEventPart1(d) {
@@ -300,21 +300,25 @@ service cloud.firestore {
         : exists(/databases/$(database)/documents/admins/$(uid));
     }
 
+    function isApprovedOrganizerDoc(uid) {
+      let od = get(/databases/$(database)/documents/organizers/$(uid));
+      return od != null && od.data.approvalStatus == 'approved';
+    }
+
     function isEventNonBootUpdate(inc, ext, ak, uid) {
       let ud = get(/databases/$(database)/documents/users/$(uid));
-      let u = ud.data;
-      let od = get(/databases/$(database)/documents/organizers/$(uid));
-      return ud != null
-        ? (u.status == 'active' && (
-            u.role == 'super_admin'
-            || (u.role == 'organizer' && ext.organizerId == uid && od != null && od.data.approvalStatus == 'approved' && !ak.hasAny(['organizerName', 'soldQuantity', 'featured', 'trending', 'ratingAvg', 'reviewCount']))
-            || exists(/databases/$(database)/documents/admins/$(uid))
-            || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
-            || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])
-          ))
-        : (exists(/databases/$(database)/documents/admins/$(uid))
-           || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
-           || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt']));
+      let active = ud != null && ud.data.status == 'active';
+      return (active && (
+          ud.data.role == 'super_admin'
+          || (ud.data.role == 'organizer' && ext.organizerId == uid
+              && !ak.hasAny(['organizerName', 'soldQuantity', 'featured', 'trending', 'ratingAvg', 'reviewCount'])
+              && isApprovedOrganizerDoc(uid))
+        ))
+        || ((ud == null || active) && (
+          exists(/databases/$(database)/documents/admins/$(uid))
+          || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
+          || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])
+        ));
     }
 
     function isValidEventCreate(eventId, tok) {
@@ -352,45 +356,45 @@ service cloud.firestore {
     }
 
     function isValidEventUpdateCore(inc, ak) {
-      return (!ak.hasAny(['organizerName']) || isStr(inc.organizerName, 1, 140))
-        && (!ak.hasAny(['title']) || isStr(inc.title, 3, 160))
-        && (!ak.hasAny(['shortDescription']) || !('shortDescription' in inc) || isStr(inc.shortDescription, 0, 320))
-        && (!ak.hasAny(['categoryGroup']) || inc.categoryGroup in ['SPORTS', 'GAMING', 'MUSIC_FESTIVALS', 'CULTURAL_RELIGIOUS', 'FOOD_LIFESTYLE', 'ENTERTAINMENT', 'BUSINESS_EDUCATION', 'OTHER'])
-        && (!ak.hasAny(['category']) || isStr(inc.category, 2, 64))
-        && (!ak.hasAny(['eventFormat']) || !('eventFormat' in inc) || inc.eventFormat in ['standard', 'tournament', 'festival'])
-        && (!ak.hasAny(['description']) || isStr(inc.description, 10, 4000))
-        && (!ak.hasAny(['country']) || isStr(inc.country, 2, 80))
-        && (!ak.hasAny(['city']) || isStr(inc.city, 2, 80))
-        && (!ak.hasAny(['venue']) || isStr(inc.venue, 2, 160))
-        && (!ak.hasAny(['status']) || inc.status in ['draft', 'published', 'paused', 'cancelled', 'completed', 'rejected'])
-        && (!ak.hasAny(['refundPolicy']) || inc.refundPolicy in ['flexible', 'moderate', 'strict', 'no_refund'])
-        && (!ak.hasAny(['updatedAt']) || isStr(inc.updatedAt, 10, 64))
-        && (!ak.hasAny(['eventDate']) || isStr(inc.eventDate, 4, 32))
-        && (!ak.hasAny(['eventTime']) || isStr(inc.eventTime, 2, 16))
-        && (!ak.hasAny(['doorsOpenTime']) || !('doorsOpenTime' in inc) || isStr(inc.doorsOpenTime, 0, 32))
-        && (!ak.hasAny(['saleStartDate']) || isStr(inc.saleStartDate, 4, 32))
-        && (!ak.hasAny(['saleEndDate']) || isStr(inc.saleEndDate, 4, 32))
-        && (!ak.hasAny(['baseCurrency']) || isStr(inc.baseCurrency, 3, 6))
-        && (!ak.hasAny(['basePrice']) || (inc.basePrice is number && inc.basePrice >= 0));
+      return (!('organizerName' in ak) || inc.organizerName.matches('(?s)^.{1,140}$'))
+        && (!('title' in ak) || inc.title.matches('(?s)^.{3,160}$'))
+        && (!('shortDescription' in ak) || inc.get('shortDescription', '').matches('(?s)^.{0,320}$'))
+        && (!('categoryGroup' in ak) || inc.categoryGroup in ['SPORTS', 'GAMING', 'MUSIC_FESTIVALS', 'CULTURAL_RELIGIOUS', 'FOOD_LIFESTYLE', 'ENTERTAINMENT', 'BUSINESS_EDUCATION', 'OTHER'])
+        && (!('category' in ak) || inc.category.matches('(?s)^.{2,64}$'))
+        && (!('eventFormat' in ak) || !('eventFormat' in inc) || inc.eventFormat in ['standard', 'tournament', 'festival'])
+        && (!('description' in ak) || (inc.description is string && inc.description.size() >= 10 && inc.description.size() <= 4000))
+        && (!('country' in ak) || inc.country.matches('(?s)^.{2,80}$'))
+        && (!('city' in ak) || inc.city.matches('(?s)^.{2,80}$'))
+        && (!('venue' in ak) || inc.venue.matches('(?s)^.{2,160}$'))
+        && (!('status' in ak) || inc.status in ['draft', 'published', 'paused', 'cancelled', 'completed', 'rejected'])
+        && (!('refundPolicy' in ak) || inc.refundPolicy in ['flexible', 'moderate', 'strict', 'no_refund'])
+        && (!('updatedAt' in ak) || inc.updatedAt.matches('(?s)^.{10,64}$'))
+        && (!('eventDate' in ak) || inc.eventDate.matches('(?s)^.{4,32}$'))
+        && (!('eventTime' in ak) || inc.eventTime.matches('(?s)^.{2,16}$'))
+        && (!('doorsOpenTime' in ak) || inc.get('doorsOpenTime', '').matches('(?s)^.{0,32}$'))
+        && (!('saleStartDate' in ak) || inc.saleStartDate.matches('(?s)^.{4,32}$'))
+        && (!('saleEndDate' in ak) || inc.saleEndDate.matches('(?s)^.{4,32}$'))
+        && (!('baseCurrency' in ak) || inc.baseCurrency.matches('(?s)^.{3,6}$'))
+        && (!('basePrice' in ak) || (inc.basePrice is number && inc.basePrice >= 0));
     }
 
     function isValidEventUpdateExtras(inc, ak) {
       return (!ak.hasAny(['totalQuantity', 'soldQuantity']) || (inc.totalQuantity is number && inc.totalQuantity >= 1 && inc.totalQuantity <= 1000000 && inc.soldQuantity is number && inc.soldQuantity >= 0 && inc.soldQuantity <= inc.totalQuantity))
-        && (!ak.hasAny(['featured']) || !('featured' in inc) || inc.featured is bool)
-        && (!ak.hasAny(['trending']) || !('trending' in inc) || inc.trending is bool)
-        && (!ak.hasAny(['minimumAge']) || !('minimumAge' in inc) || (inc.minimumAge is number && inc.minimumAge >= 0 && inc.minimumAge <= 99))
-        && (!ak.hasAny(['ageRestrictionNote']) || !('ageRestrictionNote' in inc) || isStr(inc.ageRestrictionNote, 0, 200))
-        && (!ak.hasAny(['contactEmail']) || !('contactEmail' in inc) || isStr(inc.contactEmail, 0, 200))
-        && (!ak.hasAny(['contactPhone']) || !('contactPhone' in inc) || isStr(inc.contactPhone, 0, 40))
-        && (!ak.hasAny(['contactWebsite']) || !('contactWebsite' in inc) || isStr(inc.contactWebsite, 0, 300))
-        && (!ak.hasAny(['taxRatePct']) || !('taxRatePct' in inc) || (inc.taxRatePct is number && inc.taxRatePct >= 0 && inc.taxRatePct <= 50))
-        && (!ak.hasAny(['licenseCode']) || !('licenseCode' in inc) || isStr(inc.licenseCode, 0, 64))
-        && (!ak.hasAny(['ratingAvg']) || !('ratingAvg' in inc) || (inc.ratingAvg is number && inc.ratingAvg >= 0 && inc.ratingAvg <= 5))
-        && (!ak.hasAny(['reviewCount']) || !('reviewCount' in inc) || (inc.reviewCount is number && inc.reviewCount >= 0))
-        && (!ak.hasAny(['posterUrl']) || !('posterUrl' in inc) || isStr(inc.posterUrl, 0, 1000))
-        && (!ak.hasAny(['galleryUrls']) || !('galleryUrls' in inc) || (inc.galleryUrls is list && inc.galleryUrls.size() <= 8 && (inc.galleryUrls.size() == 0 || inc.galleryUrls[0] is string)))
-        && (!ak.hasAny(['participatingTeams']) || !('participatingTeams' in inc) || (inc.participatingTeams is list && inc.participatingTeams.size() <= 24 && (inc.participatingTeams.size() == 0 || inc.participatingTeams[0] is string)))
-        && (!ak.hasAny(['highlights']) || !('highlights' in inc) || (inc.highlights is list && inc.highlights.size() <= 16 && (inc.highlights.size() == 0 || inc.highlights[0] is string)))
+        && (!('featured' in ak) || !('featured' in inc) || inc.featured is bool)
+        && (!('trending' in ak) || !('trending' in inc) || inc.trending is bool)
+        && (!('minimumAge' in ak) || !('minimumAge' in inc) || (inc.minimumAge is number && inc.minimumAge >= 0 && inc.minimumAge <= 99))
+        && (!('ageRestrictionNote' in ak) || inc.get('ageRestrictionNote', '').matches('(?s)^.{0,200}$'))
+        && (!('contactEmail' in ak) || inc.get('contactEmail', '').matches('(?s)^.{0,200}$'))
+        && (!('contactPhone' in ak) || inc.get('contactPhone', '').matches('(?s)^.{0,40}$'))
+        && (!('contactWebsite' in ak) || inc.get('contactWebsite', '').matches('(?s)^.{0,300}$'))
+        && (!('taxRatePct' in ak) || !('taxRatePct' in inc) || (inc.taxRatePct is number && inc.taxRatePct >= 0 && inc.taxRatePct <= 50))
+        && (!('licenseCode' in ak) || inc.get('licenseCode', '').matches('(?s)^.{0,64}$'))
+        && (!('ratingAvg' in ak) || !('ratingAvg' in inc) || (inc.ratingAvg is number && inc.ratingAvg >= 0 && inc.ratingAvg <= 5))
+        && (!('reviewCount' in ak) || !('reviewCount' in inc) || (inc.reviewCount is number && inc.reviewCount >= 0))
+        && (!('posterUrl' in ak) || !('posterUrl' in inc) || (inc.posterUrl is string && inc.posterUrl.size() <= 1000))
+        && (!('galleryUrls' in ak) || !('galleryUrls' in inc) || (inc.galleryUrls is list && inc.galleryUrls.size() <= 8 && (inc.galleryUrls.size() == 0 || inc.galleryUrls[0] is string)))
+        && (!('participatingTeams' in ak) || !('participatingTeams' in inc) || (inc.participatingTeams is list && inc.participatingTeams.size() <= 24 && (inc.participatingTeams.size() == 0 || inc.participatingTeams[0] is string)))
+        && (!('highlights' in ak) || !('highlights' in inc) || (inc.highlights is list && inc.highlights.size() <= 16 && (inc.highlights.size() == 0 || inc.highlights[0] is string)))
         && (!ak.hasAny(['tournamentMeta', 'festivalMeta']) || (
           'tournamentMeta' in inc
             ? (!('festivalMeta' in inc) && isValidTournamentMeta(inc.tournamentMeta))
@@ -405,7 +409,7 @@ service cloud.firestore {
       let em = tok.get('email', '');
       return ('email_verified' in tok)
         && tok.email_verified == true
-        && isValidId(eventId)
+        && eventId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
         && inc.id == ext.id
         && inc.id == eventId
         && inc.organizerId == ext.organizerId
