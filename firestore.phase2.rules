@@ -305,21 +305,23 @@ service cloud.firestore {
       return od != null && od.data.approvalStatus == 'approved';
     }
 
-    function isEventNonBootUpdate(inc, ext, ak, uid) {
-      let ud = get(/databases/$(database)/documents/users/$(uid));
-      let active = ud != null && ud.data.status == 'active';
-      return (active && (
-          ud.data.role == 'super_admin'
-          || (ud.data.role == 'organizer' && ext.organizerId == uid
-              && !ak.hasAny(['organizerName', 'soldQuantity', 'featured', 'trending', 'ratingAvg', 'reviewCount'])
-              && isApprovedOrganizerDoc(uid))
-        ))
-        || ((ud == null || active) && (
-          exists(/databases/$(database)/documents/admins/$(uid))
-          || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
-          || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])
-        ));
-    }
+  function isEventNonBootUpdate(inc, ext, ak, uid) {
+  let ud = get(/databases/$(database)/documents/users/$(uid));
+  let active = ud != null && ud.data.status == 'active';
+  let nonOrganizer = ud == null || ud.data.role != 'organizer';
+
+  return (active && (
+      ud.data.role == 'super_admin'
+      || (ud.data.role == 'organizer' && ext.organizerId == uid
+          && !ak.hasAny(['organizerName', 'soldQuantity', 'featured', 'trending', 'ratingAvg', 'reviewCount'])
+          && isApprovedOrganizerDoc(uid))
+    ))
+    || ((ud == null || active) && nonOrganizer && (
+      exists(/databases/$(database)/documents/admins/$(uid))
+      || (ext.status == 'published' && ak.hasOnly(['soldQuantity', 'updatedAt']) && inc.soldQuantity >= ext.soldQuantity)
+      || ak.hasOnly(['ratingAvg', 'reviewCount', 'updatedAt'])
+    ));
+}
 
     function isValidEventCreate(eventId, tok) {
       let inc = request.resource.data;
